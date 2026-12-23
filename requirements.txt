@@ -1,0 +1,11 @@
+# Core GUI framework
+PyQt6>=6.6.0
+
+# Computer Vision & Image Processing
+opencv-python>=4.8.0
+
+# QR / barcode decoding (pure wheel, no external DLLs)
+zxing-cpp>=2.2.0
+
+# Numerical computation
+numpy>=1.24.0
