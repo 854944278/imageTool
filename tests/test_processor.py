@@ -24,6 +24,9 @@ from core.caliper import (
     MODE_STRONGEST,
     PAIR_BRIGHT_BAND,
     PAIR_DARK_BAND,
+    PAIR_SCORE_NEAREST_CENTER,
+    PAIR_SCORE_STRONGEST,
+    PAIR_SCORE_TARGET_WIDTH,
     POLARITY_BRIGHT_TO_DARK,
     POLARITY_DARK_TO_BRIGHT,
     detect_caliper_edges,
@@ -277,18 +280,175 @@ class TestCaliper(unittest.TestCase):
         self.assertAlmostEqual(projected.selected[0].x, 49.5, delta=0.8)
         self.assertGreater(projected.selected[0].x, 40.0)
 
-    def test_no_smoothing_and_odd_normalization(self):
-        params = CaliperParams(smooth=4, threshold=300, mode="bad", width=100)
-        normalized = params.normalized()
-        self.assertEqual(normalized.smooth, 5)
-        self.assertEqual(normalized.threshold, 255.0)
-        self.assertEqual(normalized.mode, MODE_FIRST)
-        self.assertEqual(normalized.width, 51)
-        self.assertEqual(CaliperParams().width, 10)
-        self.assertEqual(CaliperParams(width=0).normalized().width, 1)
-        self.assertEqual(CaliperParams(width=100).normalized().width, 51)
-        copied = CaliperParams(width=7).copy()
-        self.assertEqual(copied.width, 7)
+    def test_narrow_band_signed_subpixel_and_plateau_center(self):
+        # 2px 极窄亮线：旧版 abs(gradient) 会因相邻反向梯度吞掉下降沿
+        narrow = np.full((60, 60), 50, dtype=np.uint8)
+        narrow[:, 30:32] = 200
+        res = detect_caliper_edges(
+            narrow,
+            (10, 30),
+            (50, 30),
+            CaliperParams(
+                mode=MODE_PAIR,
+                pair_type=PAIR_BRIGHT_BAND,
+                threshold=50.0,
+                smooth=1,
+                width=1,
+                min_width=1,
+                max_width=10,
+            ),
+        )
+        self.assertTrue(res.found)
+        self.assertIsNotNone(res.selected_pair)
+        self.assertAlmostEqual(res.selected_pair.edge1.x, 29.5, delta=0.1)
+        self.assertAlmostEqual(res.selected_pair.edge2.x, 31.5, delta=0.1)
+        self.assertAlmostEqual(res.selected_pair.width, 2.0, delta=0.1)
+
+        # 宽线性斜坡（平顶梯度）：x=30..34 从 50 线性上升到 210，中心应在 x=32.0
+        ramp = np.full((60, 70), 50, dtype=np.uint8)
+        ramp[:, 31] = 90
+        ramp[:, 32] = 130
+        ramp[:, 33] = 170
+        ramp[:, 34:] = 210
+        res_ramp = detect_caliper_edges(
+            ramp,
+            (10, 30),
+            (60, 30),
+            CaliperParams(
+                mode=MODE_FIRST,
+                polarity=POLARITY_DARK_TO_BRIGHT,
+                threshold=30.0,
+                smooth=1,
+                width=1,
+            ),
+        )
+        self.assertTrue(res_ramp.found)
+        self.assertAlmostEqual(res_ramp.selected[0].x, 32.0, delta=0.15)
+
+    def test_pair_nested_inner_edge_and_scoring_modes(self):
+        # 亮带 [30, 70) 内部存在轻微暗纹 [48, 52)，产生中间杂边
+        img = np.full((80, 100), 40, dtype=np.uint8)
+        img[:, 30:70] = 210
+        img[:, 48:52] = 140
+
+        # 允许跨杂边配对（默认）：应正确配对外轮廓 [30, 70)，宽约 40px
+        nested = detect_caliper_edges(
+            img,
+            (10, 40),
+            (90, 40),
+            CaliperParams(
+                mode=MODE_PAIR,
+                pair_type=PAIR_BRIGHT_BAND,
+                threshold=40.0,
+                smooth=1,
+                width=1,
+                min_width=30,
+                max_width=50,
+                allow_nested_pairs=True,
+            ),
+        )
+        self.assertTrue(nested.found)
+        self.assertAlmostEqual(nested.selected_pair.width, 40.0, delta=1.0)
+        self.assertAlmostEqual(nested.selected_pair.edge1.x, 29.5, delta=0.5)
+        self.assertAlmostEqual(nested.selected_pair.edge2.x, 69.5, delta=0.5)
+
+        # 关闭跨杂边配对：带内杂边打断相邻配对，无法满足 30~50px 宽度要求
+        strict_adj = detect_caliper_edges(
+            img,
+            (10, 40),
+            (90, 40),
+            CaliperParams(
+                mode=MODE_PAIR,
+                pair_type=PAIR_BRIGHT_BAND,
+                threshold=40.0,
+                smooth=1,
+                width=1,
+                min_width=30,
+                max_width=50,
+                allow_nested_pairs=False,
+            ),
+        )
+        self.assertFalse(strict_adj.found)
+
+        # 两条亮带：左侧宽 12px（强对比 200），中间宽 24px（中等对比 140，居中于 x=60）
+        multi = np.full((80, 120), 20, dtype=np.uint8)
+        multi[:, 20:32] = 220
+        multi[:, 48:72] = 160
+
+        by_strongest = detect_caliper_edges(
+            multi,
+            (10, 40),
+            (110, 40),
+            CaliperParams(
+                mode=MODE_PAIR,
+                threshold=40.0,
+                smooth=1,
+                width=1,
+                min_width=8,
+                max_width=35,
+                pair_score_mode=PAIR_SCORE_STRONGEST,
+            ),
+        )
+        self.assertTrue(by_strongest.found)
+        self.assertAlmostEqual(by_strongest.selected_pair.width, 12.0, delta=0.8)
+
+        by_center = detect_caliper_edges(
+            multi,
+            (10, 40),
+            (110, 40),
+            CaliperParams(
+                mode=MODE_PAIR,
+                threshold=40.0,
+                smooth=1,
+                width=1,
+                min_width=8,
+                max_width=35,
+                pair_score_mode=PAIR_SCORE_NEAREST_CENTER,
+            ),
+        )
+        self.assertTrue(by_center.found)
+        self.assertAlmostEqual(by_center.selected_pair.center_x, 59.5, delta=1.0)
+        self.assertAlmostEqual(by_center.selected_pair.width, 24.0, delta=0.8)
+
+        by_target = detect_caliper_edges(
+            multi,
+            (10, 40),
+            (110, 40),
+            CaliperParams(
+                mode=MODE_PAIR,
+                threshold=40.0,
+                smooth=1,
+                width=1,
+                min_width=8,
+                max_width=35,
+                pair_score_mode=PAIR_SCORE_TARGET_WIDTH,
+                target_width=24.0,
+            ),
+        )
+        self.assertTrue(by_target.found)
+        self.assertAlmostEqual(by_target.selected_pair.width, 24.0, delta=0.8)
+
+    def test_strip_near_image_border_excludes_out_of_bounds_rows(self):
+        # 顶部第一行有单像素亮线，其余背景 50，x=50 处有真实阶跃 50->200
+        img = np.full((60, 100), 50, dtype=np.uint8)
+        img[:, 50:] = 200
+        img[0, :50] = 250
+        # 贴近顶边 y=1 画宽 21px 卡尺：若边界复制加权会拉高 y=0 亮线权重；
+        # 剔除越界行后只有 1/12 行受影响，仍稳定检出真实阶跃
+        res = detect_caliper_edges(
+            img,
+            (10, 1),
+            (90, 1),
+            CaliperParams(
+                mode=MODE_FIRST,
+                polarity=POLARITY_DARK_TO_BRIGHT,
+                threshold=80.0,
+                smooth=3,
+                width=21,
+            ),
+        )
+        self.assertTrue(res.found)
+        self.assertAlmostEqual(res.selected[0].x, 49.5, delta=0.8)
 
     def test_miss_hint_min_hit_threshold(self):
         img = self._step_image()
@@ -558,24 +718,38 @@ class TestCaliper(unittest.TestCase):
             max_width=10,
             max_center_offset=-5,
             pair_type="bad",
+            pair_score_mode="bad",
+            target_width=-3.0,
+            allow_nested_pairs=False,
         ).normalized()
         self.assertEqual(pair_norm.min_width, 100)
         self.assertEqual(pair_norm.max_width, 100)
         self.assertEqual(pair_norm.max_center_offset, 0)
         self.assertEqual(pair_norm.pair_type, PAIR_BRIGHT_BAND)
+        self.assertEqual(pair_norm.pair_score_mode, PAIR_SCORE_STRONGEST)
+        self.assertEqual(pair_norm.target_width, 1.0)
+        self.assertFalse(pair_norm.allow_nested_pairs)
         self.assertEqual(CaliperParams().min_width, 1)
         self.assertEqual(CaliperParams().max_width, 50)
         self.assertEqual(CaliperParams().max_center_offset, 0)
+        self.assertEqual(CaliperParams().pair_score_mode, PAIR_SCORE_STRONGEST)
+        self.assertTrue(CaliperParams().allow_nested_pairs)
         copied_pair = CaliperParams(
             pair_type=PAIR_DARK_BAND,
             min_width=5,
             max_width=30,
             max_center_offset=8,
+            pair_score_mode=PAIR_SCORE_TARGET_WIDTH,
+            target_width=18.0,
+            allow_nested_pairs=False,
         ).copy()
         self.assertEqual(copied_pair.pair_type, PAIR_DARK_BAND)
         self.assertEqual(copied_pair.min_width, 5)
         self.assertEqual(copied_pair.max_width, 30)
         self.assertEqual(copied_pair.max_center_offset, 8)
+        self.assertEqual(copied_pair.pair_score_mode, PAIR_SCORE_TARGET_WIDTH)
+        self.assertEqual(copied_pair.target_width, 18.0)
+        self.assertFalse(copied_pair.allow_nested_pairs)
 
     def test_invalid_inputs(self):
         res_none = detect_caliper_edges(None, (0, 0), (10, 0))

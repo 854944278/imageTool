@@ -1,19 +1,20 @@
 """
 Pixel Inspector Widget displaying real-time coordinate, grayscale, RGB, and a magnified pixel patch.
+Supports compact horizontal layout and one-click collapse to free vertical space.
 """
 
 from typing import Optional, Dict, Any
 import numpy as np
 from PyQt6.QtCore import Qt, QRect
-from PyQt6.QtGui import QPainter, QColor, QFont, QPen, QBrush, QImage, QPixmap
+from PyQt6.QtGui import QPainter, QColor, QPen
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
     QLabel,
-    QGroupBox,
     QProgressBar,
     QFrame,
+    QPushButton,
 )
 
 
@@ -24,8 +25,10 @@ class MagnifierPatchWidget(QWidget):
         super().__init__(parent)
         self.patch_size = patch_size  # odd number like 9 or 11
         self._patch_img: Optional[np.ndarray] = None
-        self.setFixedSize(140, 140)
-        self.setStyleSheet("background-color: #1a1a1c; border: 1px solid #3e3e42; border-radius: 4px;")
+        self.setFixedSize(96, 96)
+        self.setStyleSheet(
+            "background-color: #16181d; border: 1px solid #353a46; border-radius: 4px;"
+        )
 
     def update_patch(self, img: Optional[np.ndarray], center_x: int, center_y: int):
         if img is None:
@@ -38,7 +41,6 @@ class MagnifierPatchWidget(QWidget):
         x0, x1 = center_x - r, center_x + r + 1
         y0, y1 = center_y - r, center_y + r + 1
 
-        # Extract patch with boundary reflection/padding
         pad_top = max(0, -y0)
         pad_bottom = max(0, y1 - h)
         pad_left = max(0, -x0)
@@ -79,7 +81,7 @@ class MagnifierPatchWidget(QWidget):
         height = self.height()
 
         if self._patch_img is None:
-            painter.setPen(QColor(100, 100, 100))
+            painter.setPen(QColor(115, 122, 138))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "无信号")
             return
 
@@ -87,7 +89,7 @@ class MagnifierPatchWidget(QWidget):
         cell_h = height / self.patch_size
         center_idx = self.patch_size // 2
 
-        is_gray = (len(self._patch_img.shape) == 2)
+        is_gray = len(self._patch_img.shape) == 2
 
         for py in range(self.patch_size):
             for px in range(self.patch_size):
@@ -108,93 +110,141 @@ class MagnifierPatchWidget(QWidget):
                 )
                 painter.fillRect(rect, color)
 
-                # Light grid lines
-                painter.setPen(QPen(QColor(255, 255, 255, 25)))
+                painter.setPen(QPen(QColor(255, 255, 255, 24)))
                 painter.drawRect(rect)
 
-        # Draw red border on center pixel
         cx_rect = QRect(
             int(center_idx * cell_w),
             int(center_idx * cell_h),
             int((center_idx + 1) * cell_w) - int(center_idx * cell_w),
             int((center_idx + 1) * cell_h) - int(center_idx * cell_h),
         )
-        painter.setPen(QPen(QColor(255, 50, 50), 2))
+        painter.setPen(QPen(QColor(255, 72, 72), 2))
         painter.drawRect(cx_rect)
 
 
-class PixelInspectorWidget(QGroupBox):
-    """Sidebar widget showing pixel values, color preview, and magnifier."""
+class PixelInspectorWidget(QFrame):
+    """紧凑可折叠像素显微镜卡片，收起后仍在标题栏保留实时坐标与灰度摘要。"""
 
     def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__("🔍 像素显微镜 (Pixel Inspector)", parent)
+        super().__init__(parent)
+        self.setProperty("card", True)
+        self._collapsed = False
 
-        layout = QVBoxLayout(self)
-        layout.setSpacing(8)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 6, 10, 8)
+        root.setSpacing(6)
 
-        # Magnifier & Color Swatch container
-        top_hbox = QHBoxLayout()
-        self.magnifier = MagnifierPatchWidget(patch_size=11, parent=self)
-        top_hbox.addWidget(self.magnifier)
+        # 顶部标题行：标题 + 折叠态实时摘要 + 收起/展开按钮
+        header = QHBoxLayout()
+        header.setSpacing(6)
+        title = QLabel("像素显微镜")
+        title.setProperty("sectionTitle", True)
+        header.addWidget(title)
 
-        # Right of top: Color Swatch + Hex
-        swatch_vbox = QVBoxLayout()
+        self.lbl_compact_summary = QLabel("悬停图像查看像素")
+        self.lbl_compact_summary.setProperty("muted", True)
+        self.lbl_compact_summary.setStyleSheet(
+            "font-family: monospace; font-size: 11px; color: #9aa3b2;"
+        )
+        header.addWidget(self.lbl_compact_summary, stretch=1)
+
+        self.btn_toggle = QPushButton("收起")
+        self.btn_toggle.setProperty("ghost", True)
+        self.btn_toggle.setFixedHeight(22)
+        self.btn_toggle.clicked.connect(self.toggle_collapsed)
+        header.addWidget(self.btn_toggle)
+        root.addLayout(header)
+
+        # 可折叠内容区：左侧 96x96 放大镜 + 右侧紧凑数据栈
+        self._body = QWidget()
+        self._body.setProperty("transparentBg", True)
+        body_layout = QHBoxLayout(self._body)
+        body_layout.setContentsMargins(0, 2, 0, 0)
+        body_layout.setSpacing(10)
+
+        self.magnifier = MagnifierPatchWidget(patch_size=11, parent=self._body)
+        body_layout.addWidget(self.magnifier, alignment=Qt.AlignmentFlag.AlignTop)
+
+        info_col = QVBoxLayout()
+        info_col.setContentsMargins(0, 0, 0, 0)
+        info_col.setSpacing(5)
+
+        # 第 1 行：色块 + Hex + 灰度值高亮
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
         self.color_swatch = QFrame()
-        self.color_swatch.setFixedSize(60, 60)
+        self.color_swatch.setFixedSize(22, 22)
         self.color_swatch.setStyleSheet(
-            "background-color: #2a2a2a; border: 2px solid #555; border-radius: 6px;"
+            "background-color: #2a2d34; border: 1px solid #555c6e; border-radius: 4px;"
         )
         self.lbl_hex = QLabel("#------")
-        self.lbl_hex.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_hex.setStyleSheet("font-family: monospace; font-weight: bold; color: #bbb;")
-
-        swatch_vbox.addWidget(self.color_swatch, alignment=Qt.AlignmentFlag.AlignCenter)
-        swatch_vbox.addWidget(self.lbl_hex)
-        top_hbox.addLayout(swatch_vbox)
-
-        layout.addLayout(top_hbox)
-
-        # Coordinates
-        self.lbl_coords = QLabel("坐标 (X, Y): -- , --")
-        self.lbl_coords.setStyleSheet("font-size: 13px; font-weight: bold; color: #4db8ff;")
-        layout.addWidget(self.lbl_coords)
-
-        # Gray Value Highlight
-        gray_header_layout = QHBoxLayout()
-        lbl_gray_title = QLabel("灰度 (Gray):")
-        lbl_gray_title.setStyleSheet("font-weight: bold;")
+        self.lbl_hex.setStyleSheet(
+            "font-family: monospace; font-size: 12px; color: #b8c1d1;"
+        )
+        lbl_gray_tag = QLabel("灰")
+        lbl_gray_tag.setStyleSheet("color: #8f98a8; font-size: 11px;")
         self.lbl_gray_val = QLabel("--")
         self.lbl_gray_val.setStyleSheet(
-            "font-size: 16px; font-weight: bold; color: #ffca28; font-family: monospace;"
+            "font-size: 16px; font-weight: bold; color: #f59e0b; font-family: monospace;"
         )
-        gray_header_layout.addWidget(lbl_gray_title)
-        gray_header_layout.addStretch()
-        gray_header_layout.addWidget(self.lbl_gray_val)
-        layout.addLayout(gray_header_layout)
+        top_row.addWidget(self.color_swatch)
+        top_row.addWidget(self.lbl_hex)
+        top_row.addStretch()
+        top_row.addWidget(lbl_gray_tag)
+        top_row.addWidget(self.lbl_gray_val)
+        info_col.addLayout(top_row)
 
-        # Gray intensity visual bar
+        # 第 2 行：灰度强弱条
         self.bar_gray = QProgressBar()
         self.bar_gray.setRange(0, 255)
         self.bar_gray.setValue(0)
         self.bar_gray.setTextVisible(False)
-        self.bar_gray.setFixedHeight(8)
+        self.bar_gray.setFixedHeight(6)
         self.bar_gray.setStyleSheet("""
             QProgressBar {
-                background-color: #222;
-                border: 1px solid #444;
-                border-radius: 4px;
-            }
-            QProgressBar::chunk {
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #111, stop:1 #fff);
+                background-color: #181a1f;
+                border: 1px solid #323744;
                 border-radius: 3px;
             }
+            QProgressBar::chunk {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #222, stop:1 #f8fafc);
+                border-radius: 2px;
+            }
         """)
-        layout.addWidget(self.bar_gray)
+        info_col.addWidget(self.bar_gray)
 
-        # RGB breakdown
-        self.lbl_rgb = QLabel("RGB: ( -- , -- , -- )")
-        self.lbl_rgb.setStyleSheet("font-family: monospace; font-size: 12px; color: #ccc;")
-        layout.addWidget(self.lbl_rgb)
+        # 第 3 行：坐标
+        self.lbl_coords = QLabel("坐标: --, --")
+        self.lbl_coords.setStyleSheet(
+            "font-size: 12px; font-weight: 600; color: #60a5fa; font-family: monospace;"
+        )
+        info_col.addWidget(self.lbl_coords)
+
+        # 第 4 行：RGB / 单通道灰度
+        self.lbl_rgb = QLabel("RGB: ( --, --, -- )")
+        self.lbl_rgb.setStyleSheet(
+            "font-family: monospace; font-size: 11px; color: #b8c1d1;"
+        )
+        info_col.addWidget(self.lbl_rgb)
+        info_col.addStretch()
+
+        body_layout.addLayout(info_col, stretch=1)
+        root.addWidget(self._body)
+        self._summary_text = "悬停图像查看像素"
+        self.lbl_compact_summary.setText("")
+
+    def set_collapsed(self, collapsed: bool):
+        self._collapsed = bool(collapsed)
+        self._body.setVisible(not self._collapsed)
+        self.lbl_compact_summary.setText(self._summary_text if self._collapsed else "")
+        self.btn_toggle.setText("展开" if self._collapsed else "收起")
+
+    def is_collapsed(self) -> bool:
+        return self._collapsed
+
+    def toggle_collapsed(self):
+        self.set_collapsed(not self._collapsed)
 
     def update_pixel(self, info: Optional[Dict[str, Any]], img: Optional[np.ndarray]):
         """Update display with current hovered pixel info."""
@@ -207,30 +257,36 @@ class PixelInspectorWidget(QGroupBox):
         r, g, b = info["rgb"]
         hex_code = info["hex"]
 
-        self.lbl_coords.setText(f"坐标 (X, Y): {x}, {y}")
+        self.lbl_coords.setText(f"坐标: {x}, {y}")
         self.lbl_gray_val.setText(f"{gray}")
         self.bar_gray.setValue(gray)
+        self._summary_text = f"({x}, {y})  灰:{gray}"
+        if self._collapsed:
+            self.lbl_compact_summary.setText(self._summary_text)
 
         if info["is_gray"]:
-            self.lbl_rgb.setText(f"单通道灰度值: {gray}")
+            self.lbl_rgb.setText(f"灰度通道: {gray}")
         else:
             self.lbl_rgb.setText(f"R:{r:3d}  G:{g:3d}  B:{b:3d}")
 
         self.lbl_hex.setText(hex_code)
         self.color_swatch.setStyleSheet(
-            f"background-color: {hex_code}; border: 2px solid #888; border-radius: 6px;"
+            f"background-color: {hex_code}; border: 1px solid #8a94a8; border-radius: 4px;"
         )
 
         self.magnifier.update_patch(img, x, y)
 
     def clear(self):
         """Reset inspector to idle state."""
-        self.lbl_coords.setText("坐标 (X, Y): -- , --")
+        self.lbl_coords.setText("坐标: --, --")
         self.lbl_gray_val.setText("--")
         self.bar_gray.setValue(0)
-        self.lbl_rgb.setText("RGB: ( -- , -- , -- )")
+        self.lbl_rgb.setText("RGB: ( --, --, -- )")
         self.lbl_hex.setText("#------")
+        self._summary_text = "悬停图像查看像素"
+        if self._collapsed:
+            self.lbl_compact_summary.setText(self._summary_text)
         self.color_swatch.setStyleSheet(
-            "background-color: #2a2a2a; border: 2px solid #555; border-radius: 6px;"
+            "background-color: #2a2d34; border: 1px solid #555c6e; border-radius: 4px;"
         )
         self.magnifier.clear()

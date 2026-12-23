@@ -1,12 +1,11 @@
 """
-Control panel sidebar containing image processing adjustments and filter controls.
-Provides real-time preview and commit/cancel workflows.
+Control panel sidebar containing image processing adjustments, caliper measurement,
+and QR code inspection controls. Organized into three clear top-level tabs.
 """
 
-from typing import Optional, Callable
+from typing import Optional
 import csv
 import math
-import cv2
 import numpy as np
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -19,7 +18,6 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QTabWidget,
-    QGroupBox,
     QSpinBox,
     QScrollArea,
     QTableWidget,
@@ -33,6 +31,8 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QLineEdit,
     QFrame,
+    QStackedWidget,
+    QButtonGroup,
 )
 
 try:
@@ -54,6 +54,9 @@ try:
         MODE_PAIR,
         PAIR_BRIGHT_BAND,
         PAIR_DARK_BAND,
+        PAIR_SCORE_STRONGEST,
+        PAIR_SCORE_NEAREST_CENTER,
+        PAIR_SCORE_TARGET_WIDTH,
         POLARITY_BRIGHT_TO_DARK,
         POLARITY_DARK_TO_BRIGHT,
     )
@@ -66,6 +69,9 @@ except (ImportError, ValueError):
         MODE_PAIR,
         PAIR_BRIGHT_BAND,
         PAIR_DARK_BAND,
+        PAIR_SCORE_STRONGEST,
+        PAIR_SCORE_NEAREST_CENTER,
+        PAIR_SCORE_TARGET_WIDTH,
         POLARITY_BRIGHT_TO_DARK,
         POLARITY_DARK_TO_BRIGHT,
     )
@@ -76,8 +82,32 @@ except (ImportError, ValueError):
     from caliper_profile import CaliperProfileWidget
 
 
+def _make_card(parent: Optional[QWidget] = None) -> QFrame:
+    card = QFrame(parent)
+    card.setProperty("card", True)
+    return card
+
+
+def _make_section_label(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setProperty("sectionTitle", True)
+    return lbl
+
+
+def _make_muted_label(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setProperty("muted", True)
+    return lbl
+
+
+def _make_divider() -> QFrame:
+    line = QFrame()
+    line.setProperty("divider", True)
+    return line
+
+
 class ControlPanel(QWidget):
-    """Sidebar providing image adjustment controls with live preview and apply actions."""
+    """右侧主控面板：顶层精简为「图像处理 / 卡尺测量 / 二维码」三个清晰页签。"""
 
     # Signal when processing preview is generated: (preview_img)
     preview_requested = pyqtSignal(object)
@@ -85,7 +115,7 @@ class ControlPanel(QWidget):
     apply_requested = pyqtSignal(object, str)
     # Signal to cancel preview and revert to current base image
     cancel_preview_requested = pyqtSignal()
-    # History action signals
+    # History action signals（保留兼容，主入口统一收敛至顶部工具栏与快捷键）
     undo_requested = pyqtSignal()
     redo_requested = pyqtSignal()
     reset_requested = pyqtSignal()
@@ -99,6 +129,10 @@ class ControlPanel(QWidget):
     caliper_mode_changed = pyqtSignal(bool)
     caliper_clear_requested = pyqtSignal()
     caliper_params_changed = pyqtSignal(object)  # CaliperParams of selected caliper
+
+    TAB_PROCESS = 0
+    TAB_CALIPER = 1
+    TAB_QR = 2
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -120,50 +154,27 @@ class ControlPanel(QWidget):
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(4, 4, 4, 4)
-        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
 
-        # Tab Widget for organized categories
+        # 顶层仅保留 3 个高频工作区页签，380px 宽度下完整显示零截断
         self.tabs = QTabWidget()
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
-        self.tab_basic = self._create_basic_tab()
-        self.tab_threshold = self._create_threshold_tab()
-        self.tab_filter = self._create_filter_tab()
-        self.tab_edge_morph = self._create_edge_morph_tab()
+        self.tab_process = self._create_process_tab()
         self.tab_caliper = self._create_caliper_tab()
         self.tab_qr = self._create_qr_tab()
 
-        self.tabs.addTab(self.tab_basic, "基础调整")
-        self.tabs.addTab(self.tab_threshold, "阈值分割")
-        self.tabs.addTab(self.tab_filter, "滤波平滑")
-        self.tabs.addTab(self.tab_edge_morph, "边缘形态")
+        self.tabs.addTab(self.tab_process, "图像处理")
         self.tabs.addTab(self.tab_caliper, "卡尺测量")
         self.tabs.addTab(self.tab_qr, "二维码")
 
         main_layout.addWidget(self.tabs, stretch=1)
 
-        # Bottom History Bar (Undo, Redo, Reset)
-        history_group = QGroupBox("📜 操作历史")
-        h_layout = QHBoxLayout(history_group)
-        h_layout.setContentsMargins(6, 6, 6, 6)
-
-        self.btn_undo = QPushButton("↩ 撤销")
-        self.btn_undo.clicked.connect(self.undo_requested.emit)
-        self.btn_undo.setEnabled(False)
-
-        self.btn_redo = QPushButton("↪ 重做")
-        self.btn_redo.clicked.connect(self.redo_requested.emit)
-        self.btn_redo.setEnabled(False)
-
-        self.btn_reset = QPushButton("↺ 恢复原图")
-        self.btn_reset.clicked.connect(self.reset_requested.emit)
-        self.btn_reset.setEnabled(False)
-
-        h_layout.addWidget(self.btn_undo)
-        h_layout.addWidget(self.btn_redo)
-        h_layout.addWidget(self.btn_reset)
-        main_layout.addWidget(history_group)
+    def select_tab(self, index: int):
+        """切换右侧主工作区页签。"""
+        if 0 <= index < self.tabs.count():
+            self.tabs.setCurrentIndex(index)
 
     def set_base_image(self, img: Optional[np.ndarray]):
         """Sets the working image that operations apply onto."""
@@ -173,63 +184,135 @@ class ControlPanel(QWidget):
         self._reset_all_sliders_silent()
 
     def update_history_state(self, can_undo: bool, can_redo: bool, can_reset: bool):
-        self.btn_undo.setEnabled(can_undo)
-        self.btn_redo.setEnabled(can_redo)
-        self.btn_reset.setEnabled(can_reset)
+        """历史操作已收敛至主工具栏；保留此方法以维持外部调用兼容。"""
+        return
 
     # -------------------------------------------------------------
-    # 1. Basic Adjustments Tab
+    # 1. Image Processing Tab（二级分段切换：基础 / 阈值 / 滤波 / 边缘形态）
     # -------------------------------------------------------------
-    def _create_basic_tab(self) -> QWidget:
+    def _create_process_tab(self) -> QWidget:
+        wrapper = QWidget()
+        wrapper.setProperty("tabPage", True)
+        layout = QVBoxLayout(wrapper)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        # 二级分段导航栏
+        seg_row = QHBoxLayout()
+        seg_row.setSpacing(4)
+        self._proc_sub_group = QButtonGroup(self)
+        self._proc_sub_group.setExclusive(True)
+        self._proc_sub_buttons = []
+
+        sub_names = ["基础调整", "阈值分割", "滤波平滑", "边缘形态"]
+        for idx, name in enumerate(sub_names):
+            btn = QPushButton(name)
+            btn.setCheckable(True)
+            btn.setProperty("segmented", True)
+            if idx == 0:
+                btn.setChecked(True)
+            self._proc_sub_group.addButton(btn, idx)
+            self._proc_sub_buttons.append(btn)
+            seg_row.addWidget(btn, stretch=1)
+
+        layout.addLayout(seg_row)
+
+        self.proc_stack = QStackedWidget()
+        self.proc_stack.setProperty("transparentBg", True)
+        self.tab_basic = self._create_basic_page()
+        self.tab_threshold = self._create_threshold_page()
+        self.tab_filter = self._create_filter_page()
+        self.tab_edge_morph = self._create_edge_morph_page()
+
+        self.proc_stack.addWidget(self.tab_basic)
+        self.proc_stack.addWidget(self.tab_threshold)
+        self.proc_stack.addWidget(self.tab_filter)
+        self.proc_stack.addWidget(self.tab_edge_morph)
+
+        self._proc_sub_group.idClicked.connect(self._on_process_sub_changed)
+        layout.addWidget(self.proc_stack, stretch=1)
+        return wrapper
+
+    def _on_process_sub_changed(self, idx: int):
+        if self._is_previewing:
+            self._is_previewing = False
+            self._current_preview_img = None
+            self.cancel_preview_requested.emit()
+        self.proc_stack.setCurrentIndex(idx)
+
+    # ---- 1.1 基础调整 ----
+    def _create_basic_page(self) -> QWidget:
         widget = QWidget()
+        widget.setProperty("transparentBg", True)
         layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
-        # Grayscale & Invert quick buttons
+        # 快捷转换卡片
+        quick_card = _make_card()
+        ql = QVBoxLayout(quick_card)
+        ql.setContentsMargins(10, 8, 10, 10)
+        ql.setSpacing(6)
+        ql.addWidget(_make_section_label("快捷转换"))
+
         btn_layout = QHBoxLayout()
-        self.btn_grayscale = QPushButton("灰度化 (Gray)")
+        btn_layout.setSpacing(6)
+        self.btn_grayscale = QPushButton("转为灰度图")
         self.btn_grayscale.clicked.connect(self._on_apply_grayscale)
-
-        self.btn_invert = QPushButton("颜色反转 (Invert)")
+        self.btn_invert = QPushButton("颜色反转")
         self.btn_invert.clicked.connect(self._on_apply_invert)
-
         btn_layout.addWidget(self.btn_grayscale)
         btn_layout.addWidget(self.btn_invert)
-        layout.addLayout(btn_layout)
+        ql.addLayout(btn_layout)
+        layout.addWidget(quick_card)
 
-        # Brightness Slider
-        layout.addWidget(QLabel("亮度调节 (Brightness):"))
+        # 亮度与对比度卡片
+        bc_card = _make_card()
+        bl = QVBoxLayout(bc_card)
+        bl.setContentsMargins(10, 8, 10, 10)
+        bl.setSpacing(8)
+        bl.addWidget(_make_section_label("亮度与对比度"))
+
+        b_hdr = QHBoxLayout()
+        b_hdr.addWidget(QLabel("亮度 (Brightness)"))
+        b_hdr.addStretch()
+        self.lbl_brightness_val = QLabel("0")
+        self.lbl_brightness_val.setStyleSheet("font-family: monospace; color: #60a5fa;")
+        b_hdr.addWidget(self.lbl_brightness_val)
+        bl.addLayout(b_hdr)
+
         self.slider_brightness = QSlider(Qt.Orientation.Horizontal)
         self.slider_brightness.setRange(-100, 100)
         self.slider_brightness.setValue(0)
-        self.lbl_brightness_val = QLabel("0")
-        b_box = QHBoxLayout()
-        b_box.addWidget(self.slider_brightness)
-        b_box.addWidget(self.lbl_brightness_val)
-        layout.addLayout(b_box)
         self.slider_brightness.valueChanged.connect(self._on_bc_slider_changed)
+        bl.addWidget(self.slider_brightness)
 
-        # Contrast Slider
-        layout.addWidget(QLabel("对比度调节 (Contrast):"))
+        c_hdr = QHBoxLayout()
+        c_hdr.addWidget(QLabel("对比度 (Contrast)"))
+        c_hdr.addStretch()
+        self.lbl_contrast_val = QLabel("0")
+        self.lbl_contrast_val.setStyleSheet("font-family: monospace; color: #60a5fa;")
+        c_hdr.addWidget(self.lbl_contrast_val)
+        bl.addLayout(c_hdr)
+
         self.slider_contrast = QSlider(Qt.Orientation.Horizontal)
         self.slider_contrast.setRange(-100, 100)
         self.slider_contrast.setValue(0)
-        self.lbl_contrast_val = QLabel("0")
-        c_box = QHBoxLayout()
-        c_box.addWidget(self.slider_contrast)
-        c_box.addWidget(self.lbl_contrast_val)
-        layout.addLayout(c_box)
         self.slider_contrast.valueChanged.connect(self._on_bc_slider_changed)
+        bl.addWidget(self.slider_contrast)
 
-        # Action buttons for Brightness/Contrast
         bc_btn_layout = QHBoxLayout()
-        self.btn_apply_bc = QPushButton("✔ 应用亮度/对比度")
+        bc_btn_layout.setSpacing(6)
+        self.btn_apply_bc = QPushButton("应用调节")
+        self.btn_apply_bc.setProperty("primary", True)
         self.btn_apply_bc.clicked.connect(self._on_apply_brightness_contrast)
-        self.btn_reset_bc = QPushButton("✖ 重置调节")
+        self.btn_reset_bc = QPushButton("重置")
         self.btn_reset_bc.clicked.connect(self._on_reset_brightness_contrast)
-        bc_btn_layout.addWidget(self.btn_apply_bc)
-        bc_btn_layout.addWidget(self.btn_reset_bc)
-        layout.addLayout(bc_btn_layout)
+        bc_btn_layout.addWidget(self.btn_apply_bc, stretch=2)
+        bc_btn_layout.addWidget(self.btn_reset_bc, stretch=1)
+        bl.addLayout(bc_btn_layout)
 
+        layout.addWidget(bc_card)
         layout.addStretch()
         return widget
 
@@ -291,60 +374,71 @@ class ControlPanel(QWidget):
         self._current_preview_img = None
         self._is_previewing = False
 
-    # -------------------------------------------------------------
-    # 2. Threshold Tab
-    # -------------------------------------------------------------
-    def _create_threshold_tab(self) -> QWidget:
+    # ---- 1.2 阈值分割 ----
+    def _create_threshold_page(self) -> QWidget:
         widget = QWidget()
+        widget.setProperty("transparentBg", True)
         layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
-        # Mode Selection
+        card = _make_card()
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(10, 8, 10, 10)
+        cl.setSpacing(8)
+        cl.addWidget(_make_section_label("二值化参数"))
+
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("模式"))
         self.cb_thresh_mode = QComboBox()
         self.cb_thresh_mode.addItems(["手动固定阈值 (Binary)", "大津法自适应 (Otsu)"])
         self.cb_thresh_mode.currentIndexChanged.connect(self._on_thresh_params_changed)
-        layout.addWidget(QLabel("二值化模式:"))
-        layout.addWidget(self.cb_thresh_mode)
+        mode_row.addWidget(self.cb_thresh_mode, stretch=1)
+        cl.addLayout(mode_row)
 
-        # Threshold slider
-        self.lbl_thresh_slider_title = QLabel("阈值 (Threshold: 0-255):")
-        layout.addWidget(self.lbl_thresh_slider_title)
+        t_hdr = QHBoxLayout()
+        self.lbl_thresh_slider_title = QLabel("阈值 (0-255)")
+        self.lbl_thresh_val = QLabel("127")
+        self.lbl_thresh_val.setStyleSheet("font-family: monospace; color: #60a5fa;")
+        t_hdr.addWidget(self.lbl_thresh_slider_title)
+        t_hdr.addStretch()
+        t_hdr.addWidget(self.lbl_thresh_val)
+        cl.addLayout(t_hdr)
 
         self.slider_thresh = QSlider(Qt.Orientation.Horizontal)
         self.slider_thresh.setRange(0, 255)
         self.slider_thresh.setValue(127)
-        self.lbl_thresh_val = QLabel("127")
-        t_box = QHBoxLayout()
-        t_box.addWidget(self.slider_thresh)
-        t_box.addWidget(self.lbl_thresh_val)
-        layout.addLayout(t_box)
         self.slider_thresh.valueChanged.connect(self._on_thresh_params_changed)
+        cl.addWidget(self.slider_thresh)
 
-        # Invert binary checkbox
-        self.chk_thresh_inv = QCheckBox("反向二值化 (Inverted Binary)")
+        opt_row = QHBoxLayout()
+        self.chk_thresh_inv = QCheckBox("反向二值化")
         self.chk_thresh_inv.toggled.connect(self._on_thresh_params_changed)
-        layout.addWidget(self.chk_thresh_inv)
-
-        # Live preview checkbox
-        self.chk_thresh_preview = QCheckBox("实时预览 (Live Preview)")
+        self.chk_thresh_preview = QCheckBox("实时预览")
         self.chk_thresh_preview.setChecked(True)
         self.chk_thresh_preview.toggled.connect(self._on_thresh_params_changed)
-        layout.addWidget(self.chk_thresh_preview)
+        opt_row.addWidget(self.chk_thresh_inv)
+        opt_row.addStretch()
+        opt_row.addWidget(self.chk_thresh_preview)
+        cl.addLayout(opt_row)
 
-        # Otsu result info label
         self.lbl_otsu_info = QLabel("")
-        self.lbl_otsu_info.setStyleSheet("color: #ffca28; font-weight: bold;")
-        layout.addWidget(self.lbl_otsu_info)
+        self.lbl_otsu_info.setStyleSheet("color: #f59e0b; font-weight: 600;")
+        self.lbl_otsu_info.setVisible(False)
+        cl.addWidget(self.lbl_otsu_info)
 
-        # Apply / Cancel buttons
         btn_layout = QHBoxLayout()
-        self.btn_apply_thresh = QPushButton("✔ 应用二值化")
+        btn_layout.setSpacing(6)
+        self.btn_apply_thresh = QPushButton("应用二值化")
+        self.btn_apply_thresh.setProperty("primary", True)
         self.btn_apply_thresh.clicked.connect(self._on_apply_threshold)
-        self.btn_cancel_thresh = QPushButton("✖ 取消预览")
+        self.btn_cancel_thresh = QPushButton("取消预览")
         self.btn_cancel_thresh.clicked.connect(self._on_cancel_threshold)
-        btn_layout.addWidget(self.btn_apply_thresh)
-        btn_layout.addWidget(self.btn_cancel_thresh)
-        layout.addLayout(btn_layout)
+        btn_layout.addWidget(self.btn_apply_thresh, stretch=2)
+        btn_layout.addWidget(self.btn_cancel_thresh, stretch=1)
+        cl.addLayout(btn_layout)
 
+        layout.addWidget(card)
         layout.addStretch()
         return widget
 
@@ -354,7 +448,7 @@ class ControlPanel(QWidget):
         self.lbl_thresh_val.setText(str(thresh_val))
         inverted = self.chk_thresh_inv.isChecked()
 
-        is_otsu = (mode_idx == 1)
+        is_otsu = mode_idx == 1
         self.slider_thresh.setEnabled(not is_otsu)
 
         if not self.chk_thresh_preview.isChecked():
@@ -365,11 +459,17 @@ class ControlPanel(QWidget):
             return
 
         if is_otsu:
-            res, computed = ImageProcessor.threshold_otsu(self._base_image, inverted=inverted)
+            res, computed = ImageProcessor.threshold_otsu(
+                self._base_image, inverted=inverted
+            )
             self.lbl_otsu_info.setText(f"Otsu 计算阈值: {computed:.1f}")
+            self.lbl_otsu_info.setVisible(True)
         else:
-            res = ImageProcessor.threshold_binary(self._base_image, thresh_val=thresh_val, inverted=inverted)
+            res = ImageProcessor.threshold_binary(
+                self._base_image, thresh_val=thresh_val, inverted=inverted
+            )
             self.lbl_otsu_info.setText("")
+            self.lbl_otsu_info.setVisible(False)
 
         self._current_preview_img = res
         self._is_previewing = True
@@ -380,7 +480,11 @@ class ControlPanel(QWidget):
             self._on_thresh_params_changed()
 
         if self._current_preview_img is not None:
-            mode_name = "Otsu" if self.cb_thresh_mode.currentIndex() == 1 else f"阈值={self.slider_thresh.value()}"
+            mode_name = (
+                "Otsu"
+                if self.cb_thresh_mode.currentIndex() == 1
+                else f"阈值={self.slider_thresh.value()}"
+            )
             self.apply_requested.emit(self._current_preview_img, f"二值化 ({mode_name})")
             self._current_preview_img = None
             self._is_previewing = False
@@ -390,61 +494,77 @@ class ControlPanel(QWidget):
         self._is_previewing = False
         self.cancel_preview_requested.emit()
 
-    # -------------------------------------------------------------
-    # 3. Filter & Blur Tab
-    # -------------------------------------------------------------
-    def _create_filter_tab(self) -> QWidget:
+    # ---- 1.3 滤波平滑 ----
+    def _create_filter_page(self) -> QWidget:
         widget = QWidget()
+        widget.setProperty("transparentBg", True)
         layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
-        layout.addWidget(QLabel("滤波算法:"))
+        card = _make_card()
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(10, 8, 10, 10)
+        cl.setSpacing(8)
+        cl.addWidget(_make_section_label("滤波与平滑"))
+
+        type_row = QHBoxLayout()
+        type_row.addWidget(QLabel("算法"))
         self.cb_filter_type = QComboBox()
-        self.cb_filter_type.addItems(["高斯滤波 (Gaussian Blur)", "均值滤波 (Mean Blur)", "中值滤波 (Median Blur)"])
+        self.cb_filter_type.addItems(
+            ["高斯滤波 (Gaussian)", "均值滤波 (Mean)", "中值滤波 (Median)"]
+        )
         self.cb_filter_type.currentIndexChanged.connect(self._on_filter_params_changed)
-        layout.addWidget(self.cb_filter_type)
+        type_row.addWidget(self.cb_filter_type, stretch=1)
+        cl.addLayout(type_row)
 
-        # Kernel Size
-        layout.addWidget(QLabel("核大小 (Kernel Size: 奇数):"))
-        self.slider_ksize = QSlider(Qt.Orientation.Horizontal)
-        self.slider_ksize.setRange(1, 15)  # Index for [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 25, 31, 41, 51]
-        self.slider_ksize.setValue(2)     # maps to 5
-        self.ksize_values = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 25, 31, 41, 51]
+        k_hdr = QHBoxLayout()
+        k_hdr.addWidget(QLabel("核大小 (奇数)"))
+        k_hdr.addStretch()
         self.lbl_ksize_val = QLabel("5 x 5")
-        k_box = QHBoxLayout()
-        k_box.addWidget(self.slider_ksize)
-        k_box.addWidget(self.lbl_ksize_val)
-        layout.addLayout(k_box)
+        self.lbl_ksize_val.setStyleSheet("font-family: monospace; color: #60a5fa;")
+        k_hdr.addWidget(self.lbl_ksize_val)
+        cl.addLayout(k_hdr)
+
+        self.slider_ksize = QSlider(Qt.Orientation.Horizontal)
+        self.slider_ksize.setRange(1, 15)
+        self.slider_ksize.setValue(2)
+        self.ksize_values = [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 25, 31, 41, 51]
         self.slider_ksize.valueChanged.connect(self._on_filter_params_changed)
+        cl.addWidget(self.slider_ksize)
 
-        # Sigma for Gaussian
-        self.lbl_sigma_title = QLabel("高斯标准差 Sigma (0=自动):")
-        layout.addWidget(self.lbl_sigma_title)
-        self.slider_sigma = QSlider(Qt.Orientation.Horizontal)
-        self.slider_sigma.setRange(0, 100)  # 0.0 to 10.0
-        self.slider_sigma.setValue(0)
+        s_hdr = QHBoxLayout()
+        self.lbl_sigma_title = QLabel("高斯 Sigma (0=自动)")
         self.lbl_sigma_val = QLabel("0.0")
-        s_box = QHBoxLayout()
-        s_box.addWidget(self.slider_sigma)
-        s_box.addWidget(self.lbl_sigma_val)
-        layout.addLayout(s_box)
-        self.slider_sigma.valueChanged.connect(self._on_filter_params_changed)
+        self.lbl_sigma_val.setStyleSheet("font-family: monospace; color: #60a5fa;")
+        s_hdr.addWidget(self.lbl_sigma_title)
+        s_hdr.addStretch()
+        s_hdr.addWidget(self.lbl_sigma_val)
+        cl.addLayout(s_hdr)
 
-        # Live Preview
-        self.chk_filter_preview = QCheckBox("实时预览 (Live Preview)")
+        self.slider_sigma = QSlider(Qt.Orientation.Horizontal)
+        self.slider_sigma.setRange(0, 100)
+        self.slider_sigma.setValue(0)
+        self.slider_sigma.valueChanged.connect(self._on_filter_params_changed)
+        cl.addWidget(self.slider_sigma)
+
+        self.chk_filter_preview = QCheckBox("实时预览")
         self.chk_filter_preview.setChecked(True)
         self.chk_filter_preview.toggled.connect(self._on_filter_params_changed)
-        layout.addWidget(self.chk_filter_preview)
+        cl.addWidget(self.chk_filter_preview)
 
-        # Apply / Cancel buttons
         btn_layout = QHBoxLayout()
-        self.btn_apply_filter = QPushButton("✔ 应用滤波")
+        btn_layout.setSpacing(6)
+        self.btn_apply_filter = QPushButton("应用滤波")
+        self.btn_apply_filter.setProperty("primary", True)
         self.btn_apply_filter.clicked.connect(self._on_apply_filter)
-        self.btn_cancel_filter = QPushButton("✖ 取消预览")
+        self.btn_cancel_filter = QPushButton("取消预览")
         self.btn_cancel_filter.clicked.connect(self._on_cancel_filter)
-        btn_layout.addWidget(self.btn_apply_filter)
-        btn_layout.addWidget(self.btn_cancel_filter)
-        layout.addLayout(btn_layout)
+        btn_layout.addWidget(self.btn_apply_filter, stretch=2)
+        btn_layout.addWidget(self.btn_cancel_filter, stretch=1)
+        cl.addLayout(btn_layout)
 
+        layout.addWidget(card)
         layout.addStretch()
         return widget
 
@@ -460,8 +580,7 @@ class ControlPanel(QWidget):
         sigma = self.slider_sigma.value() / 10.0
         self.lbl_sigma_val.setText(f"{sigma:.1f}")
 
-        # Disable sigma for mean/median
-        is_gaussian = (filter_idx == 0)
+        is_gaussian = filter_idx == 0
         self.slider_sigma.setEnabled(is_gaussian)
         self.lbl_sigma_title.setEnabled(is_gaussian)
         self.lbl_sigma_val.setEnabled(is_gaussian)
@@ -473,12 +592,11 @@ class ControlPanel(QWidget):
         if self._base_image is None:
             return
 
-        if filter_idx == 0:  # Gaussian
+        if filter_idx == 0:
             res = ImageProcessor.gaussian_blur(self._base_image, ksize=ksize, sigma=sigma)
-        elif filter_idx == 1:  # Mean
+        elif filter_idx == 1:
             res = ImageProcessor.mean_blur(self._base_image, ksize=ksize)
-        else:  # Median
-            # Median ksize must be odd and >= 3
+        else:
             actual_k = max(3, ksize)
             if actual_k % 2 == 0:
                 actual_k += 1
@@ -504,94 +622,106 @@ class ControlPanel(QWidget):
         self._is_previewing = False
         self.cancel_preview_requested.emit()
 
-    # -------------------------------------------------------------
-    # 4. Edge Detection & Morphology Tab
-    # -------------------------------------------------------------
-    def _create_edge_morph_tab(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
+    # ---- 1.4 边缘与形态学 ----
+    def _create_edge_morph_page(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
 
-        # Edge Detection Group
-        edge_group = QGroupBox("🔍 边缘提取 (Edge Detection)")
-        eg_layout = QVBoxLayout(edge_group)
+        widget = QWidget()
+        widget.setProperty("transparentBg", True)
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 2, 0)
+        layout.setSpacing(8)
+
+        # 边缘提取卡片
+        edge_card = _make_card()
+        eg = QVBoxLayout(edge_card)
+        eg.setContentsMargins(10, 8, 10, 10)
+        eg.setSpacing(6)
+        eg.addWidget(_make_section_label("边缘提取"))
 
         self.cb_edge_type = QComboBox()
         self.cb_edge_type.addItems(["Canny 边缘检测", "Sobel 梯度边缘"])
         self.cb_edge_type.currentIndexChanged.connect(self._on_edge_params_changed)
-        eg_layout.addWidget(self.cb_edge_type)
+        eg.addWidget(self.cb_edge_type)
 
-        # Canny sliders
-        self.lbl_canny_t1 = QLabel("Canny 阈值1 (Low: 50):")
-        eg_layout.addWidget(self.lbl_canny_t1)
+        self.lbl_canny_t1 = QLabel("Canny 低阈值: 50")
+        eg.addWidget(self.lbl_canny_t1)
         self.slider_canny_t1 = QSlider(Qt.Orientation.Horizontal)
         self.slider_canny_t1.setRange(0, 255)
         self.slider_canny_t1.setValue(50)
         self.slider_canny_t1.valueChanged.connect(self._on_edge_params_changed)
-        eg_layout.addWidget(self.slider_canny_t1)
+        eg.addWidget(self.slider_canny_t1)
 
-        self.lbl_canny_t2 = QLabel("Canny 阈值2 (High: 150):")
-        eg_layout.addWidget(self.lbl_canny_t2)
+        self.lbl_canny_t2 = QLabel("Canny 高阈值: 150")
+        eg.addWidget(self.lbl_canny_t2)
         self.slider_canny_t2 = QSlider(Qt.Orientation.Horizontal)
         self.slider_canny_t2.setRange(0, 255)
         self.slider_canny_t2.setValue(150)
         self.slider_canny_t2.valueChanged.connect(self._on_edge_params_changed)
-        eg_layout.addWidget(self.slider_canny_t2)
+        eg.addWidget(self.slider_canny_t2)
 
-        # Sobel controls
         self.cb_sobel_mode = QComboBox()
         self.cb_sobel_mode.addItems(["XY 综合梯度", "X 水平梯度", "Y 垂直梯度"])
         self.cb_sobel_mode.currentIndexChanged.connect(self._on_edge_params_changed)
         self.cb_sobel_mode.setVisible(False)
-        eg_layout.addWidget(self.cb_sobel_mode)
+        eg.addWidget(self.cb_sobel_mode)
 
-        self.btn_apply_edge = QPushButton("✔ 应用边缘检测")
+        self.btn_apply_edge = QPushButton("应用边缘检测")
+        self.btn_apply_edge.setProperty("primary", True)
         self.btn_apply_edge.clicked.connect(self._on_apply_edge)
-        eg_layout.addWidget(self.btn_apply_edge)
+        eg.addWidget(self.btn_apply_edge)
+        layout.addWidget(edge_card)
 
-        layout.addWidget(edge_group)
-
-        # Morphology Group
-        morph_group = QGroupBox("🧱 形态学操作 (Morphology)")
-        mg_layout = QVBoxLayout(morph_group)
+        # 形态学卡片
+        morph_card = _make_card()
+        mg = QVBoxLayout(morph_card)
+        mg.setContentsMargins(10, 8, 10, 10)
+        mg.setSpacing(6)
+        mg.addWidget(_make_section_label("形态学操作"))
 
         self.cb_morph_type = QComboBox()
         self.cb_morph_type.addItems(["膨胀 (Dilate)", "腐蚀 (Erode)"])
         self.cb_morph_type.currentIndexChanged.connect(self._on_morph_params_changed)
-        mg_layout.addWidget(self.cb_morph_type)
+        mg.addWidget(self.cb_morph_type)
 
-        # Kernel size
-        mg_layout.addWidget(QLabel("核大小 (Kernel Size):"))
+        morph_grid = QGridLayout()
+        morph_grid.setSpacing(6)
+        morph_grid.addWidget(QLabel("核大小"), 0, 0)
         self.sp_morph_ksize = QSpinBox()
         self.sp_morph_ksize.setRange(1, 31)
         self.sp_morph_ksize.setSingleStep(2)
         self.sp_morph_ksize.setValue(3)
         self.sp_morph_ksize.valueChanged.connect(self._on_morph_params_changed)
-        mg_layout.addWidget(self.sp_morph_ksize)
+        morph_grid.addWidget(self.sp_morph_ksize, 0, 1)
 
-        # Iterations
-        mg_layout.addWidget(QLabel("迭代次数 (Iterations):"))
+        morph_grid.addWidget(QLabel("迭代次数"), 0, 2)
         self.sp_morph_iters = QSpinBox()
         self.sp_morph_iters.setRange(1, 10)
         self.sp_morph_iters.setValue(1)
         self.sp_morph_iters.valueChanged.connect(self._on_morph_params_changed)
-        mg_layout.addWidget(self.sp_morph_iters)
+        morph_grid.addWidget(self.sp_morph_iters, 0, 3)
+        mg.addLayout(morph_grid)
 
-        self.btn_apply_morph = QPushButton("✔ 应用形态学")
+        morph_btns = QHBoxLayout()
+        morph_btns.setSpacing(6)
+        self.btn_apply_morph = QPushButton("应用形态学")
+        self.btn_apply_morph.setProperty("primary", True)
         self.btn_apply_morph.clicked.connect(self._on_apply_morph)
-        mg_layout.addWidget(self.btn_apply_morph)
-
-        layout.addWidget(morph_group)
-
-        # Cancel preview
-        self.btn_cancel_edge_morph = QPushButton("✖ 取消当前预览")
+        self.btn_cancel_edge_morph = QPushButton("取消预览")
         self.btn_cancel_edge_morph.clicked.connect(self._on_cancel_edge_morph)
-        layout.addWidget(self.btn_cancel_edge_morph)
+        morph_btns.addWidget(self.btn_apply_morph, stretch=2)
+        morph_btns.addWidget(self.btn_cancel_edge_morph, stretch=1)
+        mg.addLayout(morph_btns)
+        layout.addWidget(morph_card)
 
         layout.addStretch()
-        return widget
+        scroll.setWidget(widget)
+        return scroll
 
     def _on_edge_params_changed(self):
-        is_canny = (self.cb_edge_type.currentIndex() == 0)
+        is_canny = self.cb_edge_type.currentIndex() == 0
         self.lbl_canny_t1.setVisible(is_canny)
         self.slider_canny_t1.setVisible(is_canny)
         self.lbl_canny_t2.setVisible(is_canny)
@@ -600,8 +730,8 @@ class ControlPanel(QWidget):
 
         t1 = self.slider_canny_t1.value()
         t2 = self.slider_canny_t2.value()
-        self.lbl_canny_t1.setText(f"Canny 阈值1 (Low: {t1}):")
-        self.lbl_canny_t2.setText(f"Canny 阈值2 (High: {t2}):")
+        self.lbl_canny_t1.setText(f"Canny 低阈值: {t1}")
+        self.lbl_canny_t2.setText(f"Canny 高阈值: {t2}")
 
         if self._base_image is None:
             return
@@ -653,8 +783,14 @@ class ControlPanel(QWidget):
             self._on_morph_params_changed()
 
         if self._current_preview_img is not None:
-            op_name = "膨胀 (Dilate)" if self.cb_morph_type.currentIndex() == 0 else "腐蚀 (Erode)"
-            self.apply_requested.emit(self._current_preview_img, f"{op_name} (核:{self.sp_morph_ksize.value()})")
+            op_name = (
+                "膨胀 (Dilate)"
+                if self.cb_morph_type.currentIndex() == 0
+                else "腐蚀 (Erode)"
+            )
+            self.apply_requested.emit(
+                self._current_preview_img, f"{op_name} (核:{self.sp_morph_ksize.value()})"
+            )
             self._current_preview_img = None
             self._is_previewing = False
 
@@ -664,7 +800,7 @@ class ControlPanel(QWidget):
         self.cancel_preview_requested.emit()
 
     # -------------------------------------------------------------
-    # 5. Caliper (卡尺测量) Tab
+    # 2. Caliper (卡尺测量) Tab — 紧凑双列/三列网格，确保参数/剖面图/结果表同屏展示
     # -------------------------------------------------------------
     def _create_caliper_tab(self) -> QWidget:
         scroll = QScrollArea()
@@ -672,173 +808,216 @@ class ControlPanel(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
 
         widget = QWidget()
+        widget.setProperty("tabPage", True)
         layout = QVBoxLayout(widget)
         layout.setSpacing(6)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setContentsMargins(8, 8, 8, 8)
 
-        self.chk_caliper_mode = QCheckBox("手动绘制卡尺 (F7)")
+        # 顶部单行动作栏：绘制开关 + 当前卡尺标识 + 清除
+        action_row = QHBoxLayout()
+        action_row.setSpacing(6)
+        self.chk_caliper_mode = QCheckBox("绘制卡尺 (F7)")
         self.chk_caliper_mode.setToolTip(
-            "勾选后左键拖拽画带方向的卡尺线段；Esc 退出模式，Del 删除选中卡尺"
+            "勾选后左键拖拽画带方向的卡尺线段；Esc 退出，Del 删除选中卡尺"
         )
         self.chk_caliper_mode.toggled.connect(self.caliper_mode_changed.emit)
-        layout.addWidget(self.chk_caliper_mode)
+        action_row.addWidget(self.chk_caliper_mode)
 
-        self.btn_caliper_clear = QPushButton("🧹 清除全部卡尺")
+        self.lbl_caliper_current = QLabel("未选中")
+        self.lbl_caliper_current.setStyleSheet("color: #60a5fa; font-weight: 600;")
+        action_row.addStretch()
+        action_row.addWidget(self.lbl_caliper_current)
+
+        self.btn_caliper_clear = QPushButton("清除全部")
+        self.btn_caliper_clear.setFixedHeight(26)
         self.btn_caliper_clear.clicked.connect(self.caliper_clear_requested.emit)
-        layout.addWidget(self.btn_caliper_clear)
+        action_row.addWidget(self.btn_caliper_clear)
+        layout.addLayout(action_row)
 
-        self.lbl_caliper_current = QLabel("未选中卡尺")
-        self.lbl_caliper_current.setStyleSheet("color: #4db8ff; font-weight: bold;")
-        layout.addWidget(self.lbl_caliper_current)
-
-        self.caliper_params_group = QGroupBox("当前卡尺参数（每个卡尺独立）")
+        # 参数卡片（紧凑网格，单边模式仅占约 110px 高度）
+        self.caliper_params_group = _make_card()
         pg = QVBoxLayout(self.caliper_params_group)
-        pg.setSpacing(4)
+        pg.setContentsMargins(8, 8, 8, 8)
+        pg.setSpacing(6)
 
-        pg.addWidget(QLabel("边缘选择:"))
+        # 行 1：边缘选择 | 极性（双列并排）
+        mode_grid = QGridLayout()
+        mode_grid.setHorizontalSpacing(6)
+        mode_grid.setVerticalSpacing(2)
+        mode_grid.addWidget(_make_muted_label("边缘选择"), 0, 0)
+        mode_grid.addWidget(_make_muted_label("极性"), 0, 1)
+
         self.cb_caliper_mode = QComboBox()
         self.cb_caliper_mode.addItems(
             ["首边 (First)", "最强边 (Strongest)", "所有边 (All)", "边缘对 (Pair)"]
         )
         self.cb_caliper_mode.currentIndexChanged.connect(self._on_caliper_params_changed)
-        pg.addWidget(self.cb_caliper_mode)
+        mode_grid.addWidget(self.cb_caliper_mode, 1, 0)
 
-        pg.addWidget(QLabel("极性:"))
         self.cb_caliper_polarity = QComboBox()
-        self.cb_caliper_polarity.addItems(["亮到暗 (Bright→Dark)", "暗到亮 (Dark→Bright)"])
+        self.cb_caliper_polarity.addItems(["亮→暗", "暗→亮"])
         self.cb_caliper_polarity.currentIndexChanged.connect(self._on_caliper_params_changed)
-        pg.addWidget(self.cb_caliper_polarity)
+        mode_grid.addWidget(self.cb_caliper_polarity, 1, 1)
+        mode_grid.setColumnStretch(0, 3)
+        mode_grid.setColumnStretch(1, 2)
+        pg.addLayout(mode_grid)
 
-        # 边缘对专用参数（仅边缘对模式显示）
-        self.caliper_pair_widget = QWidget()
-        pair_layout = QVBoxLayout(self.caliper_pair_widget)
-        pair_layout.setContentsMargins(0, 0, 0, 0)
-        pair_layout.setSpacing(4)
-
-        pair_layout.addWidget(QLabel("配对类型:"))
-        self.cb_caliper_pair_type = QComboBox()
-        self.cb_caliper_pair_type.addItems(
-            ["亮带 (暗→亮→暗)", "暗带 (亮→暗→亮)"]
-        )
-        self.cb_caliper_pair_type.setToolTip(
-            "亮带：沿搜索方向先暗到亮、再亮到暗；暗带：先亮到暗、再暗到亮"
-        )
-        self.cb_caliper_pair_type.currentIndexChanged.connect(
-            self._on_caliper_params_changed
-        )
-        pair_layout.addWidget(self.cb_caliper_pair_type)
-
-        pair_layout.addWidget(QLabel("最小宽度 (px):"))
-        self.sp_caliper_min_width = QSpinBox()
-        self.sp_caliper_min_width.setRange(1, 1000)
-        self.sp_caliper_min_width.setValue(1)
-        self.sp_caliper_min_width.valueChanged.connect(
-            self._on_caliper_min_width_changed
-        )
-        pair_layout.addWidget(self.sp_caliper_min_width)
-
-        pair_layout.addWidget(QLabel("最大宽度 (px):"))
-        self.sp_caliper_max_width = QSpinBox()
-        self.sp_caliper_max_width.setRange(1, 1000)
-        self.sp_caliper_max_width.setValue(50)
-        self.sp_caliper_max_width.valueChanged.connect(
-            self._on_caliper_max_width_changed
-        )
-        pair_layout.addWidget(self.sp_caliper_max_width)
-
-        pair_layout.addWidget(QLabel("最大中心偏移 (0=不限):"))
-        self.sp_caliper_center_offset = QSpinBox()
-        self.sp_caliper_center_offset.setRange(0, 1000)
-        self.sp_caliper_center_offset.setValue(0)
-        self.sp_caliper_center_offset.setToolTip(
-            "配对中心沿卡尺线到线段中点的最大距离（像素）；0 表示不限制"
-        )
-        self.sp_caliper_center_offset.valueChanged.connect(
-            self._on_caliper_params_changed
-        )
-        pair_layout.addWidget(self.sp_caliper_center_offset)
-
-        pg.addWidget(self.caliper_pair_widget)
-
-        pg.addWidget(QLabel("灰度差阈值 (0-255):"))
+        # 行 2：灰度差阈值滑块（单行紧凑）
         th_row = QHBoxLayout()
+        th_row.setSpacing(6)
+        th_row.addWidget(_make_muted_label("灰度差阈值"))
         self.slider_caliper_threshold = QSlider(Qt.Orientation.Horizontal)
         self.slider_caliper_threshold.setRange(0, 255)
         self.slider_caliper_threshold.setValue(20)
         self.slider_caliper_threshold.setToolTip(
-            "阈值直接与原始条带均值剖面 i-k / i+k 两点的灰度差比较（单位灰度级）；"
-            "平滑窗口仅用于梯度峰定位与亚像素，不压低该阈值"
+            "直接比较原始条带均值剖面 i-k 与 i+k 的灰度差（0~255），不受平滑压低"
         )
         self.lbl_caliper_threshold_val = QLabel("20")
-        th_row.addWidget(self.slider_caliper_threshold)
+        self.lbl_caliper_threshold_val.setFixedWidth(26)
+        self.lbl_caliper_threshold_val.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.lbl_caliper_threshold_val.setStyleSheet(
+            "font-family: monospace; color: #60a5fa; font-weight: 600;"
+        )
+        th_row.addWidget(self.slider_caliper_threshold, stretch=1)
         th_row.addWidget(self.lbl_caliper_threshold_val)
         pg.addLayout(th_row)
         self.slider_caliper_threshold.valueChanged.connect(self._on_caliper_params_changed)
 
-        pg.addWidget(QLabel("投影宽度 (px, 1-51):"))
+        # 行 3：投影宽度 | 对比跨度 k | 平滑窗口（三列紧凑并排）
+        num_grid = QGridLayout()
+        num_grid.setHorizontalSpacing(6)
+        num_grid.setVerticalSpacing(2)
+        num_grid.addWidget(_make_muted_label("投影宽(px)"), 0, 0)
+        num_grid.addWidget(_make_muted_label("跨度 k"), 0, 1)
+        num_grid.addWidget(_make_muted_label("平滑(奇数)"), 0, 2)
+
         self.sp_caliper_width = QSpinBox()
         self.sp_caliper_width.setRange(1, 51)
         self.sp_caliper_width.setValue(10)
-        self.sp_caliper_width.setToolTip(
-            "垂直于搜索方向的条带宽度：条带内多行灰度均值投影；1 = 单线采样"
-        )
+        self.sp_caliper_width.setToolTip("垂直搜索方向的条带均值投影宽度（1=单线采样）")
         self.sp_caliper_width.valueChanged.connect(self._on_caliper_params_changed)
-        pg.addWidget(self.sp_caliper_width)
+        num_grid.addWidget(self.sp_caliper_width, 1, 0)
 
-        pg.addWidget(QLabel("对比跨度 k (1-10):"))
         self.sp_caliper_span = QSpinBox()
         self.sp_caliper_span.setRange(1, 10)
         self.sp_caliper_span.setValue(1)
-        self.sp_caliper_span.setToolTip(
-            "比较原始剖面 i-k 与 i+k 的灰度差；k=1 即 i-1/i+1，k 越大越能跨过宽过渡区"
-        )
+        self.sp_caliper_span.setToolTip("比较原始剖面 i-k 与 i+k 的灰度差")
         self.sp_caliper_span.valueChanged.connect(self._on_caliper_params_changed)
-        pg.addWidget(self.sp_caliper_span)
+        num_grid.addWidget(self.sp_caliper_span, 1, 1)
 
-        pg.addWidget(QLabel("平滑窗口 (奇数 1-15):"))
         self.sp_caliper_smooth = QSpinBox()
         self.sp_caliper_smooth.setRange(1, 15)
         self.sp_caliper_smooth.setSingleStep(2)
         self.sp_caliper_smooth.setValue(3)
-        self.sp_caliper_smooth.setToolTip(
-            "沿剖面方向的 1D 高斯核点数（1 = 不平滑）；仅用于峰定位/亚像素，不改变灰度差阈值"
-        )
+        self.sp_caliper_smooth.setToolTip("沿剖面 1D 高斯核点数（1=不平滑），仅用于峰定位与亚像素")
         self.sp_caliper_smooth.valueChanged.connect(self._on_caliper_smooth_changed)
-        pg.addWidget(self.sp_caliper_smooth)
+        num_grid.addWidget(self.sp_caliper_smooth, 1, 2)
+        pg.addLayout(num_grid)
 
+        # 边缘对专用参数区（仅边缘对模式展开，紧凑两列排布）
+        self.caliper_pair_widget = QWidget()
+        self.caliper_pair_widget.setProperty("transparentBg", True)
+        pair_layout = QVBoxLayout(self.caliper_pair_widget)
+        pair_layout.setContentsMargins(0, 4, 0, 0)
+        pair_layout.setSpacing(6)
+        pair_layout.addWidget(_make_divider())
+
+        pair_grid = QGridLayout()
+        pair_grid.setHorizontalSpacing(6)
+        pair_grid.setVerticalSpacing(3)
+
+        pair_grid.addWidget(_make_muted_label("配对类型"), 0, 0)
+        pair_grid.addWidget(_make_muted_label("优选策略"), 0, 1)
+        self.cb_caliper_pair_type = QComboBox()
+        self.cb_caliper_pair_type.addItems(["亮带 (暗→亮→暗)", "暗带 (亮→暗→亮)"])
+        self.cb_caliper_pair_type.currentIndexChanged.connect(self._on_caliper_params_changed)
+        pair_grid.addWidget(self.cb_caliper_pair_type, 1, 0)
+
+        self.cb_caliper_pair_score = QComboBox()
+        self.cb_caliper_pair_score.addItems(["最强对比度", "最接近中心", "最接近目标宽度"])
+        self.cb_caliper_pair_score.setToolTip("存在多组候选边缘对时的优选规则")
+        self.cb_caliper_pair_score.currentIndexChanged.connect(self._on_caliper_params_changed)
+        pair_grid.addWidget(self.cb_caliper_pair_score, 1, 1)
+
+        pair_grid.addWidget(_make_muted_label("最小宽度(px)"), 2, 0)
+        pair_grid.addWidget(_make_muted_label("最大宽度(px)"), 2, 1)
+        self.sp_caliper_min_width = QSpinBox()
+        self.sp_caliper_min_width.setRange(1, 1000)
+        self.sp_caliper_min_width.setValue(1)
+        self.sp_caliper_min_width.valueChanged.connect(self._on_caliper_min_width_changed)
+        pair_grid.addWidget(self.sp_caliper_min_width, 3, 0)
+
+        self.sp_caliper_max_width = QSpinBox()
+        self.sp_caliper_max_width.setRange(1, 1000)
+        self.sp_caliper_max_width.setValue(50)
+        self.sp_caliper_max_width.valueChanged.connect(self._on_caliper_max_width_changed)
+        pair_grid.addWidget(self.sp_caliper_max_width, 3, 1)
+
+        pair_grid.addWidget(_make_muted_label("最大中心偏移(0不限)"), 4, 0)
+        self.lbl_caliper_target_width = _make_muted_label("目标宽度(px)")
+        pair_grid.addWidget(self.lbl_caliper_target_width, 4, 1)
+
+        self.sp_caliper_center_offset = QSpinBox()
+        self.sp_caliper_center_offset.setRange(0, 1000)
+        self.sp_caliper_center_offset.setValue(0)
+        self.sp_caliper_center_offset.setToolTip("配对中心到线段中点的最大像素距离；0=不限")
+        self.sp_caliper_center_offset.valueChanged.connect(self._on_caliper_params_changed)
+        pair_grid.addWidget(self.sp_caliper_center_offset, 5, 0)
+
+        self.sp_caliper_target_width = QSpinBox()
+        self.sp_caliper_target_width.setRange(1, 1000)
+        self.sp_caliper_target_width.setValue(20)
+        self.sp_caliper_target_width.setToolTip("“最接近目标宽度”优选策略的目标宽度")
+        self.sp_caliper_target_width.valueChanged.connect(self._on_caliper_params_changed)
+        pair_grid.addWidget(self.sp_caliper_target_width, 5, 1)
+        pair_layout.addLayout(pair_grid)
+
+        self.chk_caliper_allow_nested = QCheckBox("允许跨杂边配对")
+        self.chk_caliper_allow_nested.setChecked(True)
+        self.chk_caliper_allow_nested.setToolTip(
+            "勾选后允许跳过带内反光或微纹理杂边配对外边界；取消勾选则仅配对相邻边"
+        )
+        self.chk_caliper_allow_nested.toggled.connect(self._on_caliper_params_changed)
+        pair_layout.addWidget(self.chk_caliper_allow_nested)
+
+        pg.addWidget(self.caliper_pair_widget)
         layout.addWidget(self.caliper_params_group)
 
-        layout.addWidget(QLabel("1D 剖面 (灰 / 灰度差):"))
+        # 1D 剖面曲线（参数紧凑后直接与参数同屏可见）
+        layout.addWidget(_make_section_label("1D 剖面（灰 / 灰度差）"))
         self.caliper_profile = CaliperProfileWidget()
+        self.caliper_profile.setMinimumHeight(165)
         layout.addWidget(self.caliper_profile)
 
+        # 测量状态与边缘对汇总
         self.lbl_caliper_status = QLabel("未选中卡尺")
         self.lbl_caliper_status.setWordWrap(True)
-        self.lbl_caliper_status.setStyleSheet("color: #ffca28; font-weight: bold;")
+        self.lbl_caliper_status.setStyleSheet("color: #f59e0b; font-weight: 600; font-size: 11px;")
         layout.addWidget(self.lbl_caliper_status)
 
         self.lbl_caliper_pair_info = QLabel("")
         self.lbl_caliper_pair_info.setWordWrap(True)
-        self.lbl_caliper_pair_info.setStyleSheet("color: #4dd0e1; font-weight: bold;")
+        self.lbl_caliper_pair_info.setStyleSheet("color: #38bdf8; font-weight: 600; font-size: 11px;")
         self.lbl_caliper_pair_info.setVisible(False)
         layout.addWidget(self.lbl_caliper_pair_info)
 
+        # 边缘明细表
         self.tbl_caliper = QTableWidget(0, 5)
         self.tbl_caliper.setHorizontalHeaderLabels(["#", "X", "Y", "灰度", "灰度差"])
+        self.tbl_caliper.setAlternatingRowColors(True)
         self.tbl_caliper.verticalHeader().setVisible(False)
         self.tbl_caliper.verticalHeader().setDefaultSectionSize(22)
         self.tbl_caliper.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tbl_caliper.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.tbl_caliper.setMinimumHeight(90)
+        self.tbl_caliper.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_caliper.setMinimumHeight(105)
         header = self.tbl_caliper.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         for column in range(1, 5):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.tbl_caliper, stretch=1)
 
-        layout.addStretch()
         self._update_caliper_mode_widgets()
         scroll.setWidget(widget)
         return scroll
@@ -847,6 +1026,10 @@ class ControlPanel(QWidget):
         is_pair = self.cb_caliper_mode.currentIndex() == 3
         if hasattr(self, "caliper_pair_widget"):
             self.caliper_pair_widget.setVisible(is_pair)
+        if hasattr(self, "cb_caliper_pair_score"):
+            use_target = is_pair and self.cb_caliper_pair_score.currentIndex() == 2
+            self.lbl_caliper_target_width.setVisible(use_target)
+            self.sp_caliper_target_width.setVisible(use_target)
         if hasattr(self, "cb_caliper_polarity"):
             self.cb_caliper_polarity.setEnabled(not is_pair)
             self.cb_caliper_polarity.setToolTip(
@@ -893,6 +1076,14 @@ class ControlPanel(QWidget):
             if self.cb_caliper_pair_type.currentIndex() == 1
             else PAIR_BRIGHT_BAND
         )
+        score_modes = [
+            PAIR_SCORE_STRONGEST,
+            PAIR_SCORE_NEAREST_CENTER,
+            PAIR_SCORE_TARGET_WIDTH,
+        ]
+        score_index = min(
+            max(self.cb_caliper_pair_score.currentIndex(), 0), len(score_modes) - 1
+        )
         return CaliperParams(
             mode=modes[mode_index],
             polarity=polarity,
@@ -904,6 +1095,9 @@ class ControlPanel(QWidget):
             min_width=int(self.sp_caliper_min_width.value()),
             max_width=int(self.sp_caliper_max_width.value()),
             max_center_offset=int(self.sp_caliper_center_offset.value()),
+            pair_score_mode=score_modes[score_index],
+            target_width=float(self.sp_caliper_target_width.value()),
+            allow_nested_pairs=bool(self.chk_caliper_allow_nested.isChecked()),
         ).normalized()
 
     def _set_caliper_params_widgets(self, params: CaliperParams):
@@ -926,6 +1120,16 @@ class ControlPanel(QWidget):
             self.sp_caliper_min_width.setValue(int(params.min_width))
             self.sp_caliper_max_width.setValue(int(params.max_width))
             self.sp_caliper_center_offset.setValue(int(params.max_center_offset))
+            score_map = {
+                PAIR_SCORE_STRONGEST: 0,
+                PAIR_SCORE_NEAREST_CENTER: 1,
+                PAIR_SCORE_TARGET_WIDTH: 2,
+            }
+            self.cb_caliper_pair_score.setCurrentIndex(
+                score_map.get(params.pair_score_mode, 0)
+            )
+            self.sp_caliper_target_width.setValue(int(round(params.target_width)))
+            self.chk_caliper_allow_nested.setChecked(bool(params.allow_nested_pairs))
         finally:
             self._caliper_params_loading = False
         self._update_caliper_mode_widgets()
@@ -954,14 +1158,14 @@ class ControlPanel(QWidget):
         enabled = active is not None
         self.caliper_params_group.setEnabled(enabled)
         if not enabled:
-            self.lbl_caliper_current.setText("未选中卡尺")
+            self.lbl_caliper_current.setText("未选中")
             self.caliper_profile.set_result(None)
             self.tbl_caliper.setRowCount(0)
             self.lbl_caliper_pair_info.setVisible(False)
             self.lbl_caliper_pair_info.setText("")
-            self.lbl_caliper_status.setText("未选中卡尺（在画布上点击卡尺线查看参数与结果）")
+            self.lbl_caliper_status.setText("点击“绘制卡尺”或在画布选中卡尺线查看参数与结果")
             return
-        self.lbl_caliper_current.setText(f"{label or '卡尺'}（参数独立）")
+        self.lbl_caliper_current.setText(f"{label or '卡尺'}（独立参数）")
         if params is not None:
             self._set_caliper_params_widgets(params)
         self.update_caliper_result(result, label)
@@ -1000,22 +1204,19 @@ class ControlPanel(QWidget):
         if result.found and pair is not None:
             self.lbl_caliper_pair_info.setText(
                 f"宽度 {pair.width:.2f}px | 中心 ({pair.center_x:.2f}, "
-                f"{pair.center_y:.2f}) | 中心偏移 {pair.center_offset:.2f}px"
+                f"{pair.center_y:.2f}) | 偏移 {pair.center_offset:.2f}px"
             )
             self.lbl_caliper_pair_info.setVisible(True)
             self.lbl_caliper_status.setText(
                 f"{label} 边缘对 | 宽度 {pair.width:.2f}px | "
-                f"中心 ({pair.center_x:.2f}, {pair.center_y:.2f}) | "
                 f"阈值 {result.params.threshold:g} | 宽 {result.params.width}px | "
                 f"k={result.params.span}"
             )
         elif result.found and result.selected:
             first = result.selected[0]
             self.lbl_caliper_status.setText(
-                f"{label} 选中 {len(result.selected)} / 候选 {len(result.candidates)} | "
-                f"({first.x:.2f}, {first.y:.2f}) | 灰度差 {first.contrast:.1f} | "
-                f"阈值 {result.params.threshold:g} | 宽 {result.params.width}px | "
-                f"k={result.params.span}"
+                f"{label} 命中 {len(result.selected)}/{len(result.candidates)} | "
+                f"({first.x:.2f}, {first.y:.2f}) | 灰度差 {first.contrast:.1f}"
             )
         elif result.positions.size < 2 or result.length <= 1e-6 or not miss_default:
             self.lbl_caliper_status.setText(
@@ -1039,8 +1240,9 @@ class ControlPanel(QWidget):
                     f"未找到边缘对：阈值 {threshold:g} 偏高；满足配对条件的最大弱边"
                     f"灰度差 {best:.2f}，阈值降到 ≤{limit} 可命中"
                 )
+            pair_scope = "边缘组合" if result.params.allow_nested_pairs else "相邻边缘"
             return (
-                "未找到边缘对：没有符合配对类型/宽度范围/中心偏移的相邻边缘"
+                f"未找到边缘对：没有符合配对类型/宽度范围/中心偏移的{pair_scope}"
                 f"（剖面最大灰度差 {float(result.max_contrast):.2f}）"
             )
         if best is not None:
@@ -1059,80 +1261,90 @@ class ControlPanel(QWidget):
         self.lbl_caliper_status.setText(text)
 
     # -------------------------------------------------------------
-    # 6. QR Code Tab
+    # 3. QR Code Tab — 紧凑操作栏 + 2x2 解码开关 + 清晰暗色状态与结果表
     # -------------------------------------------------------------
     def _create_qr_tab(self) -> QWidget:
         widget = QWidget()
+        widget.setProperty("tabPage", True)
         layout = QVBoxLayout(widget)
+        layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        self.btn_qr_detect = QPushButton("🔍 识别二维码 (F5)")
+        # 顶部主操作行
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        self.btn_qr_detect = QPushButton("识别二维码 (F5)")
+        self.btn_qr_detect.setProperty("primary", True)
         self.btn_qr_detect.clicked.connect(
             lambda: self.qr_detect_requested.emit(self.chk_qr_only_roi.isChecked())
         )
-        layout.addWidget(self.btn_qr_detect)
+        self.btn_qr_clear = QPushButton("清除标注")
+        self.btn_qr_clear.clicked.connect(self.qr_clear_requested.emit)
+        top_row.addWidget(self.btn_qr_detect, stretch=2)
+        top_row.addWidget(self.btn_qr_clear, stretch=1)
+        layout.addLayout(top_row)
 
         roi_row = QHBoxLayout()
+        roi_row.setSpacing(10)
         self.chk_qr_roi_mode = QCheckBox("手动框选 (F6)")
         self.chk_qr_roi_mode.toggled.connect(self.qr_roi_mode_changed.emit)
-        self.chk_qr_only_roi = QCheckBox("仅框内")
+        self.chk_qr_only_roi = QCheckBox("仅识别框内")
         self.chk_qr_only_roi.setChecked(True)
-        self.chk_qr_only_roi.setToolTip(
-            "勾选：只识别框选区域；未命中时仍会回退到全图，避免漏检"
-        )
+        self.chk_qr_only_roi.setToolTip("仅识别框选区域；未命中时回退全图避免漏检")
         roi_row.addWidget(self.chk_qr_roi_mode)
         roi_row.addWidget(self.chk_qr_only_roi)
+        roi_row.addStretch()
         layout.addLayout(roi_row)
 
-        self.btn_qr_clear = QPushButton("🧹 清除框与标注")
-        self.btn_qr_clear.clicked.connect(self.qr_clear_requested.emit)
-        layout.addWidget(self.btn_qr_clear)
+        # 解码参数与提取正则合并为一张紧凑卡片
+        cfg_card = _make_card()
+        cg = QVBoxLayout(cfg_card)
+        cg.setContentsMargins(8, 8, 8, 8)
+        cg.setSpacing(6)
 
-        params_group = QGroupBox("解码参数")
-        pg = QVBoxLayout(params_group)
-        self.chk_qr_rotate = QCheckBox("尝试旋转 (try_rotate)")
+        opt_grid = QGridLayout()
+        opt_grid.setHorizontalSpacing(8)
+        opt_grid.setVerticalSpacing(4)
+        self.chk_qr_rotate = QCheckBox("尝试旋转")
         self.chk_qr_rotate.setChecked(True)
-        self.chk_qr_downscale = QCheckBox("尝试降采样 (try_downscale)")
+        self.chk_qr_downscale = QCheckBox("尝试降采样")
         self.chk_qr_downscale.setChecked(False)
         self.chk_qr_downscale.setToolTip("加速但可能丢失小码，默认关闭")
-        self.chk_qr_upscale = QCheckBox("小图自动放大重试")
+        self.chk_qr_upscale = QCheckBox("小图放大重试")
         self.chk_qr_upscale.setChecked(True)
-        self.chk_qr_qr_only = QCheckBox("仅解码二维码格式")
+        self.chk_qr_qr_only = QCheckBox("仅二维码格式")
         self.chk_qr_qr_only.setChecked(True)
-        for chk in (
-            self.chk_qr_rotate,
-            self.chk_qr_downscale,
-            self.chk_qr_upscale,
-            self.chk_qr_qr_only,
-        ):
-            pg.addWidget(chk)
-        layout.addWidget(params_group)
 
-        extract_group = QGroupBox("内容提取（可选）")
-        eg = QVBoxLayout(extract_group)
+        opt_grid.addWidget(self.chk_qr_rotate, 0, 0)
+        opt_grid.addWidget(self.chk_qr_downscale, 0, 1)
+        opt_grid.addWidget(self.chk_qr_upscale, 1, 0)
+        opt_grid.addWidget(self.chk_qr_qr_only, 1, 1)
+        cg.addLayout(opt_grid)
+
+        cg.addWidget(_make_divider())
+        regex_row = QHBoxLayout()
+        regex_row.setSpacing(6)
+        regex_row.addWidget(_make_muted_label("正则提取"))
         self.edt_qr_regex = QLineEdit()
-        self.edt_qr_regex.setPlaceholderText(r"正则，例：(\d{8,}) 或 SN\d+，留空则用原文")
-        self.edt_qr_regex.setToolTip(
-            "对解码文本做正则匹配，取第 1 个分组；结果用于表格显示、复制与导出"
-        )
-        eg.addWidget(self.edt_qr_regex)
-        layout.addWidget(extract_group)
+        self.edt_qr_regex.setPlaceholderText(r"可选，如 (\d{8,})，留空用原文")
+        self.edt_qr_regex.setToolTip("对解码文本做正则匹配并取第 1 分组")
+        regex_row.addWidget(self.edt_qr_regex, stretch=1)
+        cg.addLayout(regex_row)
+        layout.addWidget(cfg_card)
 
+        # 暗色背景清晰的亮蓝状态提示
         self.lbl_qr_status = QLabel("未识别")
         self.lbl_qr_status.setWordWrap(True)
-        self.lbl_qr_status.setStyleSheet("color: #1565c0; font-weight: bold;")
+        self.lbl_qr_status.setStyleSheet("color: #60a5fa; font-weight: 600; font-size: 11px;")
         layout.addWidget(self.lbl_qr_status)
 
         self.tbl_qr = QTableWidget(0, 3)
         self.tbl_qr.setHorizontalHeaderLabels(["内容", "位置", "耗时"])
+        self.tbl_qr.setAlternatingRowColors(True)
         self.tbl_qr.verticalHeader().setVisible(False)
         self.tbl_qr.verticalHeader().setDefaultSectionSize(22)
-        self.tbl_qr.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.tbl_qr.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
+        self.tbl_qr.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_qr.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.tbl_qr.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         header = self.tbl_qr.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -1142,23 +1354,22 @@ class ControlPanel(QWidget):
         layout.addWidget(self.tbl_qr, stretch=1)
 
         action_row = QHBoxLayout()
-        self.btn_qr_copy = QPushButton("📋 复制")
+        action_row.setSpacing(6)
+        self.btn_qr_copy = QPushButton("复制结果")
         self.btn_qr_copy.clicked.connect(self._on_qr_copy)
-        self.btn_qr_export = QPushButton("💾 CSV")
+        self.btn_qr_export = QPushButton("导出 CSV")
         self.btn_qr_export.clicked.connect(self._on_qr_export_csv)
-        self.btn_qr_diag = QPushButton("🩺 诊断")
+        self.btn_qr_diag = QPushButton("诊断")
         self.btn_qr_diag.clicked.connect(self._on_qr_show_diagnostics)
         action_row.addWidget(self.btn_qr_copy)
         action_row.addWidget(self.btn_qr_export)
         action_row.addWidget(self.btn_qr_diag)
         layout.addLayout(action_row)
 
-        self.btn_qr_burn = QPushButton("🖌 标注到图像（可撤销）")
-        self.btn_qr_burn.setToolTip("把选框与识别文本画进像素，写入操作历史，可 Ctrl+Z 撤销")
+        self.btn_qr_burn = QPushButton("标注到图像（可撤销）")
+        self.btn_qr_burn.setToolTip("把选框与识别文本画进像素并写入历史，可 Ctrl+Z 撤销")
         self.btn_qr_burn.clicked.connect(self.qr_apply_annotation_requested.emit)
         layout.addWidget(self.btn_qr_burn)
-
-        layout.addStretch()
         return widget
 
     def qr_extract_regex(self) -> str:
@@ -1251,7 +1462,6 @@ class ControlPanel(QWidget):
         if not path:
             return
         try:
-            # utf-8-sig 保证 Excel 打开中文不乱码
             with open(path, "w", encoding="utf-8-sig", newline="") as handle:
                 writer = csv.writer(handle)
                 writer.writerow(
@@ -1305,7 +1515,6 @@ class ControlPanel(QWidget):
     # General Tab Switching and Reset
     # -------------------------------------------------------------
     def _on_tab_changed(self, index: int):
-        # Cancel any active preview when switching tabs to avoid stale preview confusion
         if self._is_previewing:
             self._is_previewing = False
             self._current_preview_img = None
@@ -1323,11 +1532,7 @@ class ControlPanel(QWidget):
 
 
 class QRDiagnosticDialog(QDialog):
-    """失败诊断窗口：展示每个预处理变体及其命中数量。
-
-    识别不出来的时候，先看这里能判断是"码根本不在图里"还是
-    "某个预处理把码搞坏了"，比反复猜阈值有效得多。
-    """
+    """失败诊断窗口：展示每个预处理变体及其命中数量。"""
 
     def __init__(self, variants, diagnostics, elapsed_ms: float, parent=None):
         super().__init__(parent)
@@ -1362,9 +1567,9 @@ class QRDiagnosticDialog(QDialog):
 
             title = QLabel(f"{name}   命中 {hits}")
             title.setStyleSheet(
-                "color: #2e7d32; font-weight: bold;"
+                "color: #4ade80; font-weight: 600;"
                 if hits
-                else "color: #b71c1c;"
+                else "color: #f87171;"
             )
             cell_layout.addWidget(title)
 
@@ -1394,4 +1599,3 @@ class QRDiagnosticDialog(QDialog):
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(self.accept)
         layout.addWidget(close_btn)
-

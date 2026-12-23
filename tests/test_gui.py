@@ -268,6 +268,70 @@ class TestGUI(unittest.TestCase):
         panel.cb_caliper_pair_type.setCurrentIndex(0)
         self.assertTrue(item.result().found)
 
+        # 配对优选策略与目标宽度控件联动
+        self.assertTrue(panel.sp_caliper_target_width.isHidden())
+        panel.cb_caliper_pair_score.setCurrentIndex(2)  # 最接近目标宽度
+        self.assertFalse(panel.sp_caliper_target_width.isHidden())
+        self.assertEqual(item.params().pair_score_mode, "target_width")
+        panel.sp_caliper_target_width.setValue(40)
+        self.assertAlmostEqual(item.params().target_width, 40.0)
+        panel.chk_caliper_allow_nested.setChecked(False)
+        self.assertFalse(item.params().allow_nested_pairs)
+
+    def test_caliper_single_item_recompute_and_min_length(self):
+        canvas = self.window.canvas
+        self.window.act_caliper.trigger()
+        item1 = canvas.add_caliper(QPointF(10, 50), QPointF(180, 50))
+        item2 = canvas.add_caliper(QPointF(10, 120), QPointF(180, 120))
+        self.assertIsNotNone(item1)
+        self.assertIsNotNone(item2)
+
+        # 统计重算目标：仅移动 item2 时不应重算 item1
+        recomputed = []
+        orig_recompute = self.window._recompute_caliper
+
+        def tracked_recompute(it):
+            recomputed.append(it)
+            return orig_recompute(it)
+
+        self.window._recompute_caliper = tracked_recompute
+        try:
+            item2.changed.emit(item2)
+        finally:
+            self.window._recompute_caliper = orig_recompute
+        self.assertEqual(recomputed, [item2])
+
+        # 端点最小长度保护：将终点推到与起点重合，长度仍应 >= MIN_LENGTH(8.0)
+        clamped_end = item1._enforce_min_length(item1.start(), item1.start(), item1.end())
+        self.assertGreaterEqual(
+            ((clamped_end.x() - item1.start().x()) ** 2
+             + (clamped_end.y() - item1.start().y()) ** 2) ** 0.5,
+            7.99,
+        )
+
+    def test_ui_layout_tabs_and_collapsible_inspector(self):
+        panel = self.window.control_panel
+        hud = self.window.pixel_hud
+
+        # 顶层 3 个清晰主 Tab
+        self.assertEqual(panel.tabs.count(), 3)
+        self.assertEqual(panel.tabs.tabText(0), "图像处理")
+        self.assertEqual(panel.tabs.tabText(1), "卡尺测量")
+        self.assertEqual(panel.tabs.tabText(2), "二维码")
+
+        # 工具栏激活卡尺自动切换到卡尺测量 Tab
+        self.window.act_caliper.setChecked(True)
+        self.assertEqual(panel.tabs.currentIndex(), panel.TAB_CALIPER)
+
+        # 像素显微镜支持折叠与展开
+        self.assertFalse(hud.is_collapsed())
+        hud.toggle_collapsed()
+        self.assertTrue(hud.is_collapsed())
+        self.assertTrue(hud._body.isHidden())
+        hud.toggle_collapsed()
+        self.assertFalse(hud.is_collapsed())
+        self.assertFalse(hud._body.isHidden())
+
 
 if __name__ == "__main__":
     unittest.main()

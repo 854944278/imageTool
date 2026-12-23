@@ -34,9 +34,18 @@ MODE_PAIR = "pair"
 PAIR_BRIGHT_BAND = "bright_band"
 PAIR_DARK_BAND = "dark_band"
 
+PAIR_SCORE_STRONGEST = "strongest"
+PAIR_SCORE_NEAREST_CENTER = "nearest_center"
+PAIR_SCORE_TARGET_WIDTH = "target_width"
+
 VALID_MODES = (MODE_FIRST, MODE_STRONGEST, MODE_ALL, MODE_PAIR)
 VALID_POLARITIES = (POLARITY_BRIGHT_TO_DARK, POLARITY_DARK_TO_BRIGHT)
 VALID_PAIR_TYPES = (PAIR_BRIGHT_BAND, PAIR_DARK_BAND)
+VALID_PAIR_SCORE_MODES = (
+    PAIR_SCORE_STRONGEST,
+    PAIR_SCORE_NEAREST_CENTER,
+    PAIR_SCORE_TARGET_WIDTH,
+)
 
 
 @dataclass
@@ -53,6 +62,9 @@ class CaliperParams:
     min_width: int = 1
     max_width: int = 50
     max_center_offset: int = 0
+    pair_score_mode: str = PAIR_SCORE_STRONGEST
+    target_width: float = 20.0
+    allow_nested_pairs: bool = True
 
     def normalized(self) -> "CaliperParams":
         mode = self.mode if self.mode in VALID_MODES else MODE_FIRST
@@ -102,6 +114,19 @@ class CaliperParams:
         except (TypeError, ValueError):
             max_center_offset = 0
         max_center_offset = min(1000, max(0, max_center_offset))
+        pair_score_mode = (
+            self.pair_score_mode
+            if self.pair_score_mode in VALID_PAIR_SCORE_MODES
+            else PAIR_SCORE_STRONGEST
+        )
+        try:
+            target_width = float(self.target_width)
+            if not math.isfinite(target_width):
+                target_width = 20.0
+        except (TypeError, ValueError):
+            target_width = 20.0
+        target_width = min(1000.0, max(1.0, target_width))
+        allow_nested_pairs = bool(self.allow_nested_pairs)
         return CaliperParams(
             mode=mode,
             polarity=polarity,
@@ -113,6 +138,9 @@ class CaliperParams:
             min_width=min_width,
             max_width=max_width,
             max_center_offset=max_center_offset,
+            pair_score_mode=pair_score_mode,
+            target_width=target_width,
+            allow_nested_pairs=allow_nested_pairs,
         )
 
     def copy(self) -> "CaliperParams":
@@ -127,6 +155,9 @@ class CaliperParams:
             min_width=self.min_width,
             max_width=self.max_width,
             max_center_offset=self.max_center_offset,
+            pair_score_mode=self.pair_score_mode,
+            target_width=self.target_width,
+            allow_nested_pairs=self.allow_nested_pairs,
         )
 
 
@@ -243,30 +274,38 @@ def _sample_profile(
     ux, uy = dx / length, dy / length
     nx, ny = -uy, ux
 
-    acc = np.zeros(count, dtype=np.float64)
-    for offset in offsets:
-        xs = np.clip(base_xs + nx * offset, 0.0, w - 1.0)
-        ys = np.clip(base_ys + ny * offset, 0.0, h - 1.0)
-        x0 = np.floor(xs).astype(np.int32)
-        y0 = np.floor(ys).astype(np.int32)
-        x1 = np.minimum(x0 + 1, w - 1)
-        y1 = np.minimum(y0 + 1, h - 1)
-        fx = (xs - x0).astype(np.float32)
-        fy = (ys - y0).astype(np.float32)
+    # 使用 2D 网格一次性 cv2.remap 完成整个投影条带的双线性采样，替代逐行 Python 循环
+    map_x = (base_xs[np.newaxis, :] + nx * offsets[:, np.newaxis]).astype(np.float32)
+    map_y = (base_ys[np.newaxis, :] + ny * offsets[:, np.newaxis]).astype(np.float32)
+    strip = cv2.remap(
+        gray,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
 
-        v00 = gray[y0, x0]
-        v01 = gray[y0, x1]
-        v10 = gray[y1, x0]
-        v11 = gray[y1, x1]
-        line = (
-            v00 * (1.0 - fx) * (1.0 - fy)
-            + v01 * fx * (1.0 - fy)
-            + v10 * (1.0 - fx) * fy
-            + v11 * fx * fy
+    in_bounds = (
+        (map_x >= 0.0)
+        & (map_x <= float(w - 1))
+        & (map_y >= 0.0)
+        & (map_y <= float(h - 1))
+    )
+    if bool(np.all(in_bounds)):
+        samples = strip.mean(axis=0, dtype=np.float64).astype(np.float32)
+    else:
+        # 条带靠近图像边缘时，仅对图像内部有效采样行求均值，避免边界像素被重复加权
+        valid_counts = np.sum(in_bounds, axis=0)
+        valid_sums = np.sum(
+            np.where(in_bounds, strip.astype(np.float64), 0.0), axis=0
         )
-        acc += line
+        fallback = strip.mean(axis=0, dtype=np.float64)
+        samples = np.where(
+            valid_counts > 0,
+            valid_sums / np.maximum(valid_counts, 1),
+            fallback,
+        ).astype(np.float32)
 
-    samples = (acc / float(offsets.size)).astype(np.float32)
     return positions, samples, float(length)
 
 
@@ -344,6 +383,123 @@ def _build_pair(
     )
 
 
+def _select_best_pair(
+    pairs: List[CaliperPair], params: CaliperParams
+) -> CaliperPair:
+    """按配置的评分模式从候选边缘对中选择最优配对。"""
+    if params.pair_score_mode == PAIR_SCORE_NEAREST_CENTER:
+        return max(
+            pairs,
+            key=lambda pair: (-pair.center_offset, pair.min_contrast, -pair.edge1.t),
+        )
+    if params.pair_score_mode == PAIR_SCORE_TARGET_WIDTH:
+        target = float(params.target_width)
+        return max(
+            pairs,
+            key=lambda pair: (
+                -abs(pair.width - target),
+                pair.min_contrast,
+                -pair.center_offset,
+                -pair.edge1.t,
+            ),
+        )
+    return max(pairs, key=lambda pair: (pair.min_contrast, -pair.edge1.t))
+
+
+def _extract_signed_peaks(
+    positions: np.ndarray,
+    samples: np.ndarray,
+    gradient: np.ndarray,
+    start_i: int,
+    end_i: int,
+    span: int,
+    step: float,
+    length: float,
+    start: Tuple[float, float],
+    dx: float,
+    dy: float,
+) -> List[CaliperEdge]:
+    """按带符号梯度分别提取上升沿与下降沿局部极大值，支持平顶居中与异号隔离亚像素。"""
+    peaks: List[CaliperEdge] = []
+    grad64 = gradient.astype(np.float64)
+
+    for sign in (1.0, -1.0):
+        g = sign * grad64
+        i = start_i
+        while i <= end_i:
+            val = float(g[i])
+            if val <= 0.0:
+                i += 1
+                continue
+
+            # 合并连续平顶（避免浮点微小误差导致 1px 跳变或宽斜坡偏向左端）
+            tol = 1e-6 * max(1.0, val)
+            p_start = i
+            p_end = i
+            while p_end + 1 <= end_i and abs(float(g[p_end + 1]) - val) <= tol:
+                p_end += 1
+            i = p_end + 1
+
+            left_val = float(g[p_start - 1])
+            right_val = float(g[p_end + 1])
+            if not (val > left_val and val > right_val):
+                continue
+
+            # 单点峰用同号邻点做抛物线亚像素（异号邻点截断为 0，避免窄线反向梯度拉偏）；
+            # 多点平顶直接定位在平台几何中心。
+            if p_start == p_end:
+                l_pos = max(0.0, left_val)
+                r_pos = max(0.0, right_val)
+                denom = l_pos - 2.0 * val + r_pos
+                delta = 0.0
+                peak = val
+                if abs(denom) > 1e-9:
+                    candidate_delta = 0.5 * (l_pos - r_pos) / denom
+                    if -1.0 < candidate_delta < 1.0:
+                        delta = candidate_delta
+                        peak = val - 0.25 * (l_pos - r_pos) * delta
+                        if peak < val:
+                            peak = val
+                center_idx = float(p_start) + delta
+                raw_contrast = float(samples[p_start + span] - samples[p_start - span])
+            else:
+                center_idx = 0.5 * (p_start + p_end)
+                peak = val
+                mid_low = (p_start + p_end) // 2
+                mid_high = (p_start + p_end + 1) // 2
+                c_low = float(samples[mid_low + span] - samples[mid_low - span])
+                c_high = float(samples[mid_high + span] - samples[mid_high - span])
+                raw_contrast = 0.5 * (c_low + c_high)
+
+            if sign * raw_contrast <= 0.0:
+                continue
+
+            base_idx = int(math.floor(center_idx))
+            frac = center_idx - base_idx
+            t = float(positions[base_idx]) + frac * step
+            t = min(max(t, 0.0), length)
+            ratio = t / length if length > 0.0 else 0.0
+            x = start[0] + dx * ratio
+            y = start[1] + dy * ratio
+            edge_gray = _interp_profile(samples, base_idx, frac)
+            signed_peak = math.copysign(peak, sign)
+
+            peaks.append(
+                CaliperEdge(
+                    index=0,
+                    t=t,
+                    x=x,
+                    y=y,
+                    gray=edge_gray,
+                    gradient=float(signed_peak),
+                    contrast=raw_contrast,
+                )
+            )
+
+    peaks.sort(key=lambda edge: edge.t)
+    return peaks
+
+
 def detect_caliper_edges(
     img: np.ndarray,
     start: Tuple[float, float],
@@ -404,76 +560,53 @@ def detect_caliper_edges(
     dx = result.end[0] - result.start[0]
     dy = result.end[1] - result.start[1]
 
-    # 先收集全部局部极大值（两种极性、梯度与原始灰度差同号），不先做阈值过滤
-    peaks: List[CaliperEdge] = []
-    for i in range(start_i, end_i + 1):
-        signed = float(gradient[i])
-        if signed == 0.0:
-            continue
-
-        mag = abs(signed)
-        left = abs(float(gradient[i - 1]))
-        right = abs(float(gradient[i + 1]))
-        # 局部极大值（平台取起点），用平滑梯度定位候选位置
-        if not (mag > left and mag >= right):
-            continue
-
-        raw_contrast = float(samples[i + span] - samples[i - span])
-        if signed > 0.0:
-            if raw_contrast <= 0.0:
-                continue
-        else:
-            if raw_contrast >= 0.0:
-                continue
-
-        # 抛物线亚像素插值（基于平滑梯度峰）
-        denom = left - 2.0 * mag + right
-        delta = 0.0
-        peak = mag
-        if abs(denom) > 1e-9:
-            candidate_delta = 0.5 * (left - right) / denom
-            if -1.0 < candidate_delta < 1.0:
-                delta = candidate_delta
-                peak = mag - 0.25 * (left - right) * delta
-                if peak < mag:
-                    peak = mag
-
-        t = float(positions[i]) + delta * step
-        t = min(max(t, 0.0), length)
-        ratio = t / length if length > 0 else 0.0
-        x = result.start[0] + dx * ratio
-        y = result.start[1] + dy * ratio
-        edge_gray = _interp_profile(samples, i, delta)
-        signed_peak = math.copysign(peak, signed)
-
-        peaks.append(
-            CaliperEdge(
-                index=0,
-                t=t,
-                x=x,
-                y=y,
-                gray=edge_gray,
-                gradient=float(signed_peak),
-                contrast=raw_contrast,
-            )
-        )
+    # 按带符号梯度收集全部局部极大值（支持平顶居中与窄线异号隔离），不先做阈值过滤
+    peaks = _extract_signed_peaks(
+        positions=positions,
+        samples=samples,
+        gradient=gradient,
+        start_i=start_i,
+        end_i=end_i,
+        span=span,
+        step=step,
+        length=length,
+        start=result.start,
+        dx=dx,
+        dy=dy,
+    )
 
     if p.mode == MODE_PAIR:
-        # 阈值过滤后，仅相邻候选边参与配对
         candidates = [edge for edge in peaks if edge.strength >= p.threshold]
         for idx, edge in enumerate(candidates, start=1):
             edge.index = idx
 
         pairs: List[CaliperPair] = []
-        for a, b in zip(candidates, candidates[1:]):
-            pair = _build_pair(a, b, p, length, result.start, dx, dy)
-            if pair is not None:
-                pairs.append(pair)
+        if p.allow_nested_pairs:
+            # 允许跨中间杂边组合配对，避免带内反光或微纹理打断真实边界配对
+            cand_count = len(candidates)
+            for a_idx in range(cand_count):
+                for b_idx in range(a_idx + 1, cand_count):
+                    pair = _build_pair(
+                        candidates[a_idx],
+                        candidates[b_idx],
+                        p,
+                        length,
+                        result.start,
+                        dx,
+                        dy,
+                    )
+                    if pair is not None:
+                        pairs.append(pair)
+        else:
+            for a, b in zip(candidates, candidates[1:]):
+                pair = _build_pair(a, b, p, length, result.start, dx, dy)
+                if pair is not None:
+                    pairs.append(pair)
         result.candidates = candidates
         result.pairs = pairs
 
-        # 未命中提示：在所有局部极大值中找满足配对约束的相邻边对，
-        # 其可命中的最低阈值 = 两侧较弱边灰度差最大值（且中间不能有更高峰阻隔）。
+        # 未命中提示：在所有局部极大值中找满足配对约束的边对，
+        # 其可命中的最低阈值 = 两侧较弱边灰度差最大值（严格相邻模式还需中间无更高峰阻隔）。
         best_possible: Optional[float] = None
         mags = [edge.strength for edge in peaks]
         peak_count = len(peaks)
@@ -493,11 +626,12 @@ def detect_caliper_edges(
                 ):
                     continue
                 weak = min(mags[a_idx], mags[b_idx])
-                between_max = (
-                    max(mags[a_idx + 1 : b_idx]) if b_idx > a_idx + 1 else 0.0
-                )
-                if weak <= between_max:
-                    continue
+                if not p.allow_nested_pairs:
+                    between_max = (
+                        max(mags[a_idx + 1 : b_idx]) if b_idx > a_idx + 1 else 0.0
+                    )
+                    if weak <= between_max:
+                        continue
                 if best_possible is None or weak > best_possible:
                     best_possible = weak
         result.min_hit_threshold = best_possible
@@ -509,9 +643,7 @@ def detect_caliper_edges(
             result.message = "未找到符合条件的边缘对"
             return result
 
-        best_pair = max(
-            pairs, key=lambda pair: (pair.min_contrast, -pair.edge1.t)
-        )
+        best_pair = _select_best_pair(pairs, p)
         result.selected_pair = best_pair
         result.selected = [best_pair.edge1, best_pair.edge2]
         result.found = True

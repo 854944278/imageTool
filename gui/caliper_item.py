@@ -34,7 +34,7 @@ MIN_LENGTH = 8.0
 class CaliperItem(QGraphicsObject):
     """可拖动/可拉伸的卡尺线段，绘制方向箭头与边缘结果。"""
 
-    changed = pyqtSignal()
+    changed = pyqtSignal(object)
     request_delete = pyqtSignal(object)
 
     def __init__(
@@ -104,6 +104,11 @@ class CaliperItem(QGraphicsObject):
         if label == self._label:
             return
         self._label = label
+        self.update()
+
+    def on_view_scale_changed(self):
+        """视图缩放变化时刷新依赖屏幕像素尺寸的包围盒，避免极端缩放产生重绘残影。"""
+        self.prepareGeometryChange()
         self.update()
 
     # ------------------------------------------------------------------
@@ -405,17 +410,44 @@ class CaliperItem(QGraphicsObject):
         self._end_orig = QPointF(self._end)
         event.accept()
 
+    def _enforce_min_length(
+        self, moving: QPointF, fixed: QPointF, fallback_moving: QPointF
+    ) -> QPointF:
+        """拖动端点时保持线段长度不小于 MIN_LENGTH，防止起终点重合锁死。"""
+        dx = moving.x() - fixed.x()
+        dy = moving.y() - fixed.y()
+        dist = (dx * dx + dy * dy) ** 0.5
+        if dist >= MIN_LENGTH:
+            return moving
+        if dist > 1e-6:
+            ux, uy = dx / dist, dy / dist
+        else:
+            fdx = fallback_moving.x() - fixed.x()
+            fdy = fallback_moving.y() - fixed.y()
+            fdist = (fdx * fdx + fdy * fdy) ** 0.5
+            if fdist <= 1e-6:
+                return QPointF(fallback_moving)
+            ux, uy = fdx / fdist, fdy / fdist
+        candidate = self._clamp_point(
+            QPointF(fixed.x() + ux * MIN_LENGTH, fixed.y() + uy * MIN_LENGTH)
+        )
+        if QLineF(candidate, fixed).length() < MIN_LENGTH - 1e-3:
+            return QPointF(fallback_moving)
+        return candidate
+
     def mouseMoveEvent(self, event):
         if self._mode is None:
             super().mouseMoveEvent(event)
             return
         delta = event.pos() - self._press_pos
         if self._mode == "start":
-            new_start = self._clamp_point(self._start_orig + delta)
             new_end = QPointF(self._end_orig)
+            raw_start = self._clamp_point(self._start_orig + delta)
+            new_start = self._enforce_min_length(raw_start, new_end, self._start)
         elif self._mode == "end":
             new_start = QPointF(self._start_orig)
-            new_end = self._clamp_point(self._end_orig + delta)
+            raw_end = self._clamp_point(self._end_orig + delta)
+            new_end = self._enforce_min_length(raw_end, new_start, self._end)
         else:
             dx, dy = self._clamped_shift(delta.x(), delta.y())
             new_start = QPointF(self._start_orig.x() + dx, self._start_orig.y() + dy)
@@ -426,7 +458,7 @@ class CaliperItem(QGraphicsObject):
             self._start = new_start
             self._end = new_end
             self.update()
-            self.changed.emit()
+            self.changed.emit(self)
         event.accept()
 
     def _clamped_shift(self, dx: float, dy: float):
@@ -445,7 +477,7 @@ class CaliperItem(QGraphicsObject):
     def mouseReleaseEvent(self, event):
         if self._mode is not None:
             self._mode = None
-            self.changed.emit()
+            self.changed.emit(self)
             event.accept()
             return
         super().mouseReleaseEvent(event)

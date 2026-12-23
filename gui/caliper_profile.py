@@ -32,8 +32,8 @@ class CaliperProfileWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = self.rect()
-        painter.fillRect(rect, QColor(35, 35, 38))
-        border_pen = QPen(QColor(62, 62, 68), 1.0)
+        painter.fillRect(rect, QColor(24, 26, 31))
+        border_pen = QPen(QColor(50, 55, 68), 1.0)
         painter.setPen(border_pen)
         painter.drawRect(rect.adjusted(0, 0, -1, -1))
 

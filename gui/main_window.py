@@ -5,10 +5,11 @@ Assembles Canvas, Pixel Inspector, Control Panel, Menu, Toolbar, and Status Bar.
 
 from pathlib import Path
 from typing import Optional
+import logging
 import re
 import cv2
 import numpy as np
-from PyQt6.QtCore import Qt, QRectF
+from PyQt6.QtCore import Qt, QRectF, QTimer
 from PyQt6.QtGui import QAction, QIcon, QKeySequence, QDragEnterEvent, QDropEvent
 from PyQt6.QtWidgets import (
     QMainWindow,
@@ -54,6 +55,7 @@ class MainWindow(QMainWindow):
         self.qr_decoder = QRDecoder()
         self._qr_results: list = []
         self._active_caliper = None
+        self._pending_fit_view: bool = False
 
         self._init_ui()
         self._create_menus_and_toolbars()
@@ -72,9 +74,10 @@ class MainWindow(QMainWindow):
 
         # 2. Right Side Panel
         right_panel = QWidget()
+        right_panel.setMinimumWidth(340)
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(6, 6, 6, 6)
-        right_layout.setSpacing(8)
+        right_layout.setSpacing(6)
 
         # Pixel Inspector
         self.pixel_hud = PixelInspectorWidget(right_panel)
@@ -100,14 +103,15 @@ class MainWindow(QMainWindow):
         self.canvas.roi_mode_changed.connect(self._on_qr_roi_mode_from_canvas)
         self.canvas.caliper_mode_changed.connect(self._on_caliper_mode_from_canvas)
         self.canvas.caliper_changed.connect(self._on_caliper_items_changed)
+        self.canvas.caliper_item_changed.connect(self._on_caliper_item_geometry_changed)
         self.canvas.caliper_selection_changed.connect(self._on_caliper_selection_changed)
         self.canvas.caliper_params_factory = self._inherited_caliper_params
         right_layout.addWidget(self.control_panel, stretch=1)
 
         main_splitter.addWidget(right_panel)
 
-        # Set splitter sizes: Canvas takes 75%, Sidebar takes 25%
-        main_splitter.setSizes([950, 330])
+        # Set splitter sizes: Canvas takes ~70%, Sidebar takes 380px
+        main_splitter.setSizes([900, 380])
         main_splitter.setCollapsible(0, False)
         main_splitter.setCollapsible(1, False)
 
@@ -136,23 +140,23 @@ class MainWindow(QMainWindow):
         self.addToolBar(toolbar)
 
         # File Actions
-        file_menu = menubar.addMenu("文件 (&F)")
+        file_menu = menubar.addMenu("文件")
 
-        self.act_open = QAction("打开图像... (&O)", self)
+        self.act_open = QAction("打开", self)
         self.act_open.setShortcut(QKeySequence.StandardKey.Open)
         self.act_open.setStatusTip("打开本地图像文件")
         self.act_open.triggered.connect(self.open_image_dialog)
         file_menu.addAction(self.act_open)
         toolbar.addAction(self.act_open)
 
-        self.act_save = QAction("保存图像 (&S)", self)
+        self.act_save = QAction("保存", self)
         self.act_save.setShortcut(QKeySequence.StandardKey.Save)
         self.act_save.setStatusTip("覆盖保存当前图像")
         self.act_save.triggered.connect(self.save_image_current)
         file_menu.addAction(self.act_save)
         toolbar.addAction(self.act_save)
 
-        self.act_save_as = QAction("另存为... (&A)", self)
+        self.act_save_as = QAction("另存为...", self)
         self.act_save_as.setShortcut(QKeySequence.StandardKey.SaveAs)
         self.act_save_as.setStatusTip("另存图像到新文件")
         self.act_save_as.triggered.connect(self.save_image_as_dialog)
@@ -160,7 +164,7 @@ class MainWindow(QMainWindow):
 
         file_menu.addSeparator()
 
-        self.act_exit = QAction("退出 (&X)", self)
+        self.act_exit = QAction("退出", self)
         self.act_exit.setShortcut(QKeySequence.StandardKey.Quit)
         self.act_exit.triggered.connect(self.close)
         file_menu.addAction(self.act_exit)
@@ -168,23 +172,23 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
 
         # Edit Actions
-        edit_menu = menubar.addMenu("编辑 (&E)")
+        edit_menu = menubar.addMenu("编辑")
 
-        self.act_undo = QAction("撤销 (&U)", self)
+        self.act_undo = QAction("撤销", self)
         self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
         self.act_undo.setStatusTip("撤销上一步操作")
         self.act_undo.triggered.connect(self.action_undo)
         edit_menu.addAction(self.act_undo)
         toolbar.addAction(self.act_undo)
 
-        self.act_redo = QAction("重做 (&R)", self)
+        self.act_redo = QAction("重做", self)
         self.act_redo.setShortcut(QKeySequence.StandardKey.Redo)
         self.act_redo.setStatusTip("恢复重做上一步撤销的操作")
         self.act_redo.triggered.connect(self.action_redo)
         edit_menu.addAction(self.act_redo)
         toolbar.addAction(self.act_redo)
 
-        self.act_reset = QAction("恢复初始图像 (&R)", self)
+        self.act_reset = QAction("恢复原图", self)
         self.act_reset.setShortcut("Ctrl+Shift+R")
         self.act_reset.setStatusTip("放弃所有修改并恢复到打开时的原图")
         self.act_reset.triggered.connect(self.action_reset)
@@ -194,36 +198,38 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
 
         # View Actions
-        view_menu = menubar.addMenu("视图 (&V)")
+        view_menu = menubar.addMenu("视图")
 
-        self.act_fit = QAction("适应窗口 (&F)", self)
+        self.act_fit = QAction("适应窗口", self)
         self.act_fit.setShortcut("Ctrl+0")
         self.act_fit.setStatusTip("自适应窗口完整显示图像")
         self.act_fit.triggered.connect(self.canvas.fit_to_window)
         view_menu.addAction(self.act_fit)
         toolbar.addAction(self.act_fit)
 
-        self.act_actual = QAction("100% 原始像素 (&1)", self)
+        self.act_actual = QAction("1:1 像素", self)
         self.act_actual.setShortcut("Ctrl+1")
         self.act_actual.setStatusTip("以 1:1 原始尺寸缩放显示")
         self.act_actual.triggered.connect(self.canvas.reset_zoom)
         view_menu.addAction(self.act_actual)
         toolbar.addAction(self.act_actual)
 
-        self.act_zoom_in = QAction("放大 (+)", self)
+        self.act_zoom_in = QAction("放大", self)
         self.act_zoom_in.setShortcut(QKeySequence.StandardKey.ZoomIn)
         self.act_zoom_in.triggered.connect(lambda: self.canvas.zoom_in(1.25))
         view_menu.addAction(self.act_zoom_in)
 
-        self.act_zoom_out = QAction("缩小 (-)", self)
+        self.act_zoom_out = QAction("缩小", self)
         self.act_zoom_out.setShortcut(QKeySequence.StandardKey.ZoomOut)
         self.act_zoom_out.triggered.connect(lambda: self.canvas.zoom_out(0.8))
         view_menu.addAction(self.act_zoom_out)
 
-        # Tool Actions
-        tool_menu = menubar.addMenu("工具 (&T)")
+        toolbar.addSeparator()
 
-        self.act_caliper = QAction("卡尺测量 (&L)", self)
+        # Tool Actions
+        tool_menu = menubar.addMenu("工具")
+
+        self.act_caliper = QAction("卡尺测量", self)
         self.act_caliper.setShortcut("F7")
         self.act_caliper.setCheckable(True)
         self.act_caliper.setStatusTip(
@@ -233,20 +239,20 @@ class MainWindow(QMainWindow):
         tool_menu.addAction(self.act_caliper)
         toolbar.addAction(self.act_caliper)
 
-        self.act_caliper_clear = QAction("清除全部卡尺 (&M)", self)
+        self.act_caliper_clear = QAction("清除全部卡尺", self)
         self.act_caliper_clear.setStatusTip("清除画布上所有卡尺与检测结果")
         self.act_caliper_clear.triggered.connect(self._on_caliper_clear)
         tool_menu.addAction(self.act_caliper_clear)
         tool_menu.addSeparator()
 
-        self.act_qr_detect = QAction("识别二维码 (&Q)", self)
+        self.act_qr_detect = QAction("识别二维码", self)
         self.act_qr_detect.setShortcut("F5")
         self.act_qr_detect.setStatusTip("识别当前图像中的二维码（有选区时优先识别框内）")
         self.act_qr_detect.triggered.connect(self._on_qr_detect_action)
         tool_menu.addAction(self.act_qr_detect)
         toolbar.addAction(self.act_qr_detect)
 
-        self.act_qr_roi = QAction("手动框选二维码 (&B)", self)
+        self.act_qr_roi = QAction("框选二维码", self)
         self.act_qr_roi.setShortcut("F6")
         self.act_qr_roi.setCheckable(True)
         self.act_qr_roi.setStatusTip("左键拖拽画出识别区域，双击选区立即识别，Del 删除")
@@ -254,21 +260,27 @@ class MainWindow(QMainWindow):
         tool_menu.addAction(self.act_qr_roi)
         toolbar.addAction(self.act_qr_roi)
 
-        self.act_qr_clear = QAction("清除选框与标注 (&C)", self)
+        self.act_qr_clear = QAction("清除选框与标注", self)
         self.act_qr_clear.setStatusTip("清除所有手动选区与识别标注")
         self.act_qr_clear.triggered.connect(self._on_qr_clear)
         tool_menu.addAction(self.act_qr_clear)
 
         # Help Actions
-        help_menu = menubar.addMenu("帮助 (&H)")
+        help_menu = menubar.addMenu("帮助")
 
-        act_shortcuts = QAction("使用提示与快捷键 (&S)", self)
+        act_shortcuts = QAction("使用提示与快捷键", self)
         act_shortcuts.triggered.connect(self._show_shortcuts_dialog)
         help_menu.addAction(act_shortcuts)
 
-        act_about = QAction("关于 (&A)", self)
+        act_about = QAction("关于", self)
         act_about.triggered.connect(self._show_about_dialog)
         help_menu.addAction(act_about)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._pending_fit_view:
+            self._pending_fit_view = False
+            QTimer.singleShot(0, self.canvas.fit_to_window)
 
     def load_image_from_path(self, path_str: str) -> bool:
         """Load and display an image from file path."""
@@ -279,7 +291,13 @@ class MainWindow(QMainWindow):
 
         self.current_file_path = path_str
         self.history_mgr.set_initial_image(img)
-        self.canvas.set_image(img, fit_view=True)
+        if self.isVisible():
+            self.canvas.set_image(img, fit_view=True)
+            self._pending_fit_view = False
+        else:
+            # 窗口尚未完成首次布局时延后至 showEvent 执行自适应缩放，避免视口未就绪缩成极小图
+            self.canvas.set_image(img, fit_view=False)
+            self._pending_fit_view = True
         self.control_panel.set_base_image(img)
 
         filename = Path(path_str).name
@@ -444,7 +462,11 @@ class MainWindow(QMainWindow):
             result = detect_caliper_edges(
                 img, (start.x(), start.y()), (end.x(), end.y()), item.params()
             )
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).exception(
+                "卡尺检测计算异常: %s", item.label() or "Caliper"
+            )
+            self.lbl_status_msg.setText(f"卡尺计算失败: {exc}")
             result = None
         item.set_result(result)
         return result
@@ -474,6 +496,8 @@ class MainWindow(QMainWindow):
             )
 
     def _on_caliper_mode_from_action(self, checked: bool):
+        if checked:
+            self.control_panel.select_tab(ControlPanel.TAB_CALIPER)
         self.canvas.set_caliper_mode(checked)
 
     def _on_caliper_mode_from_panel(self, checked: bool):
@@ -497,16 +521,26 @@ class MainWindow(QMainWindow):
             self._active_caliper = next(
                 (item for item in items if item.isSelected()), None
             )
+        # 仅计算尚未生成结果的新增卡尺，避免增删时重复重算全部已有卡尺
         for item in items:
-            self._recompute_caliper(item)
+            if item.result() is None:
+                self._recompute_caliper(item)
         self._sync_caliper_panel()
+
+    def _on_caliper_item_geometry_changed(self, item):
+        """单个卡尺移动或拉伸时，仅重算该卡尺并更新当前面板结果。"""
+        if item is None or item not in self.canvas.get_caliper_items():
+            return
+        self._recompute_caliper(item)
+        if item is self._active_caliper:
+            self.control_panel.update_caliper_result(item.result(), item.label())
 
     def _on_caliper_selection_changed(self, item):
         items = self.canvas.get_caliper_items()
         if item not in items:
             item = None
         self._active_caliper = item
-        if item is not None:
+        if item is not None and item.result() is None:
             self._recompute_caliper(item)
         self._sync_caliper_panel()
 
@@ -542,6 +576,8 @@ class MainWindow(QMainWindow):
             self.lbl_status_msg.setText("就绪")
 
     def _on_qr_roi_mode_from_action(self, checked: bool):
+        if checked:
+            self.control_panel.select_tab(ControlPanel.TAB_QR)
         self._sync_qr_roi_ui(checked)
         self.canvas.set_roi_mode(checked)
         self._update_qr_mode_status(checked)
@@ -556,6 +592,7 @@ class MainWindow(QMainWindow):
         self._update_qr_mode_status(checked)
 
     def _on_qr_detect_action(self):
+        self.control_panel.select_tab(ControlPanel.TAB_QR)
         self._on_qr_detect(self.control_panel.chk_qr_only_roi.isChecked())
 
     def _on_qr_detect(self, only_roi: bool = False):

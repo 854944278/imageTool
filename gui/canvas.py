@@ -62,7 +62,8 @@ class ImageCanvas(QGraphicsView):
     roi_changed = pyqtSignal()         # Emits when any ROI box is added/moved/resized
     roi_decode_requested = pyqtSignal(object)  # Emits the QRRoiItem to decode
     roi_mode_changed = pyqtSignal(bool)        # Emits when ROI selection mode toggles
-    caliper_changed = pyqtSignal()             # 卡尺新增/移动/删除
+    caliper_changed = pyqtSignal()             # 卡尺列表增删/清空
+    caliper_item_changed = pyqtSignal(object)  # 单个卡尺几何移动/拉伸
     caliper_selection_changed = pyqtSignal(object)  # 当前选中的 CaliperItem 或 None
     caliper_mode_changed = pyqtSignal(bool)    # 卡尺绘制模式切换
 
@@ -175,6 +176,7 @@ class ImageCanvas(QGraphicsView):
 
         self.scale(scale_val, scale_val)
         self._current_zoom = scale_val
+        self._notify_calipers_scale_changed()
         self.centerOn(self._pixmap_item)
         self.zoom_changed.emit(self._current_zoom)
 
@@ -184,6 +186,7 @@ class ImageCanvas(QGraphicsView):
             return
         self.resetTransform()
         self._current_zoom = 1.0
+        self._notify_calipers_scale_changed()
         self.centerOn(self._pixmap_item)
         self.zoom_changed.emit(self._current_zoom)
 
@@ -198,7 +201,12 @@ class ImageCanvas(QGraphicsView):
         if self._min_zoom <= new_zoom <= self._max_zoom:
             self.scale(factor, factor)
             self._current_zoom = new_zoom
+            self._notify_calipers_scale_changed()
             self.zoom_changed.emit(self._current_zoom)
+
+    def _notify_calipers_scale_changed(self):
+        for item in self._caliper_items:
+            item.on_view_scale_changed()
 
     def wheelEvent(self, event: QWheelEvent):
         """Smooth zooming with mouse wheel centered at mouse position."""
@@ -485,8 +493,11 @@ class ImageCanvas(QGraphicsView):
         self.caliper_changed.emit()
         return item
 
-    def _on_caliper_geometry_changed(self):
-        self.caliper_changed.emit()
+    def _on_caliper_geometry_changed(self, item=None):
+        if item is not None:
+            self.caliper_item_changed.emit(item)
+        else:
+            self.caliper_changed.emit()
 
     def remove_caliper_item(self, item):
         if item in self._caliper_items:
