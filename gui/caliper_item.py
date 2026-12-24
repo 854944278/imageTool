@@ -20,9 +20,9 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QGraphicsItem, QGraphicsObject
 
 try:
-    from core.caliper import CaliperParams, CaliperResult
+    from algo.caliper import CaliperParams, CaliperResult
 except (ImportError, ValueError):
-    from ..core.caliper import CaliperParams, CaliperResult
+    from ..algo.caliper import CaliperParams, CaliperResult
 
 HANDLE_PX = 9.0
 ARROW_LEN_PX = 11.0
@@ -205,8 +205,9 @@ class CaliperItem(QGraphicsObject):
             uy = (self._end.y() - self._start.y()) / length
             nx, ny = -uy, ux
 
-        # 投影条带区域（宽 > 1 时显示）
+        # 投影条带区域（宽 > 1 时显示；多分区时同步绘制子条带分割线）
         strip_width = max(1, int(self._params.width))
+        sample_count = min(strip_width, max(1, int(getattr(self._params, "sample_count", 1))))
         if strip_width > 1 and length > 1e-6:
             half = strip_width / 2.0
             band = QPolygonF(
@@ -227,6 +228,22 @@ class CaliperItem(QGraphicsObject):
             painter.setPen(band_pen)
             painter.setBrush(QBrush(band_fill))
             painter.drawPolygon(band)
+
+            if sample_count > 1:
+                div_color = QColor(200, 210, 225, 130)
+                div_pen = QPen(div_color, 1.0)
+                div_pen.setCosmetic(True)
+                div_pen.setStyle(Qt.PenStyle.DotLine)
+                painter.setPen(div_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                base_rows, rem = divmod(strip_width, sample_count)
+                row_cursor = 0
+                for idx in range(sample_count - 1):
+                    row_cursor += base_rows + (1 if idx < rem else 0)
+                    offset = -half + row_cursor
+                    p_a = QPointF(self._start.x() + nx * offset, self._start.y() + ny * offset)
+                    p_b = QPointF(self._end.x() + nx * offset, self._end.y() + ny * offset)
+                    painter.drawLine(QLineF(p_a, p_b))
 
         # 主线
         line_pen = QPen(color, 1.7)
@@ -294,30 +311,35 @@ class CaliperItem(QGraphicsObject):
                     )
                     painter.drawEllipse(point, self._px(EDGE_RADIUS_PX), self._px(EDGE_RADIUS_PX))
 
-            pair = result.selected_pair
-            if pair is not None:
-                p1 = QPointF(pair.edge1.x, pair.edge1.y)
-                p2 = QPointF(pair.edge2.x, pair.edge2.y)
+            pairs_to_draw = (
+                [strip.selected_pair for strip in result.strips if strip.selected_pair is not None]
+                if result.sample_count > 1
+                else ([result.selected_pair] if result.selected_pair is not None else [])
+            )
+            if pairs_to_draw:
                 pair_pen = QPen(QColor(0, 220, 255), 1.4)
                 pair_pen.setCosmetic(True)
                 pair_pen.setStyle(Qt.PenStyle.DashLine)
-                painter.setPen(pair_pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawLine(QLineF(p1, p2))
-                center = QPointF(pair.center_x, pair.center_y)
                 cross_r = self._px(4.5)
                 cross_pen = QPen(QColor(0, 220, 255), 1.4)
                 cross_pen.setCosmetic(True)
-                painter.setPen(cross_pen)
-                painter.drawEllipse(center, cross_r, cross_r)
-                painter.drawLine(
-                    QLineF(center.x() - cross_r * 1.8, center.y(),
-                           center.x() + cross_r * 1.8, center.y())
-                )
-                painter.drawLine(
-                    QLineF(center.x(), center.y() - cross_r * 1.8,
-                           center.x(), center.y() + cross_r * 1.8)
-                )
+                for pair in pairs_to_draw:
+                    p1 = QPointF(pair.edge1.x, pair.edge1.y)
+                    p2 = QPointF(pair.edge2.x, pair.edge2.y)
+                    painter.setPen(pair_pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawLine(QLineF(p1, p2))
+                    center = QPointF(pair.center_x, pair.center_y)
+                    painter.setPen(cross_pen)
+                    painter.drawEllipse(center, cross_r, cross_r)
+                    painter.drawLine(
+                        QLineF(center.x() - cross_r * 1.8, center.y(),
+                               center.x() + cross_r * 1.8, center.y())
+                    )
+                    painter.drawLine(
+                        QLineF(center.x(), center.y() - cross_r * 1.8,
+                               center.x(), center.y() + cross_r * 1.8)
+                    )
 
         # 文字（屏幕坐标，不随缩放变形）
         self._draw_texts(painter, scale, color, selected)
@@ -342,8 +364,18 @@ class CaliperItem(QGraphicsObject):
         result = self._result
         if result is not None:
             if result.selected and selected:
-                pair = result.selected_pair
-                if pair is not None:
+                if result.sample_count > 1:
+                    if result.pairs:
+                        avg_w = sum(p.width for p in result.pairs) / len(result.pairs)
+                        info = f"{result.found_sample_count}/{result.sample_count} W均={avg_w:.2f}"
+                        painter.setPen(QPen(QColor(0, 220, 255)))
+                    else:
+                        info = f"命中 {result.found_sample_count}/{result.sample_count} ({len(result.selected)}边)"
+                        painter.setPen(QPen(QColor(255, 130, 130)))
+                    mid_anchor = transform.map(self.midpoint())
+                    painter.drawText(mid_anchor + QPointF(8.0, -10.0), info)
+                elif result.selected_pair is not None:
+                    pair = result.selected_pair
                     center_anchor = transform.map(
                         QPointF(pair.center_x, pair.center_y)
                     )

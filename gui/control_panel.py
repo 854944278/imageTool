@@ -46,7 +46,7 @@ except (ImportError, ValueError):
     from ..utils.io_utils import cv_to_qpixmap
 
 try:
-    from core.caliper import (
+    from algo.caliper import (
         CaliperParams,
         MODE_FIRST,
         MODE_STRONGEST,
@@ -61,7 +61,7 @@ try:
         POLARITY_DARK_TO_BRIGHT,
     )
 except (ImportError, ValueError):
-    from ..core.caliper import (
+    from ..algo.caliper import (
         CaliperParams,
         MODE_FIRST,
         MODE_STRONGEST,
@@ -75,11 +75,6 @@ except (ImportError, ValueError):
         POLARITY_BRIGHT_TO_DARK,
         POLARITY_DARK_TO_BRIGHT,
     )
-
-try:
-    from .caliper_profile import CaliperProfileWidget
-except (ImportError, ValueError):
-    from caliper_profile import CaliperProfileWidget
 
 
 def _make_card(parent: Optional[QWidget] = None) -> QFrame:
@@ -885,27 +880,38 @@ class ControlPanel(QWidget):
         pg.addLayout(th_row)
         self.slider_caliper_threshold.valueChanged.connect(self._on_caliper_params_changed)
 
-        # 行 3：投影宽度 | 对比跨度 k | 平滑窗口（三列紧凑并排）
+        # 行 3：投影宽度 | 分区数 | 跨度 k | 平滑窗口（2x2 紧凑网格）
         num_grid = QGridLayout()
         num_grid.setHorizontalSpacing(6)
         num_grid.setVerticalSpacing(2)
         num_grid.addWidget(_make_muted_label("投影宽(px)"), 0, 0)
-        num_grid.addWidget(_make_muted_label("跨度 k"), 0, 1)
-        num_grid.addWidget(_make_muted_label("平滑(奇数)"), 0, 2)
+        num_grid.addWidget(_make_muted_label("分区数"), 0, 1)
 
         self.sp_caliper_width = QSpinBox()
-        self.sp_caliper_width.setRange(1, 51)
+        self.sp_caliper_width.setRange(1, 500)
         self.sp_caliper_width.setValue(10)
-        self.sp_caliper_width.setToolTip("垂直搜索方向的条带均值投影宽度（1=单线采样）")
-        self.sp_caliper_width.valueChanged.connect(self._on_caliper_params_changed)
+        self.sp_caliper_width.setToolTip("垂直搜索方向的条带投影总宽度（1=单线采样）")
+        self.sp_caliper_width.valueChanged.connect(self._on_caliper_width_changed)
         num_grid.addWidget(self.sp_caliper_width, 1, 0)
+
+        self.sp_caliper_sample_count = QSpinBox()
+        self.sp_caliper_sample_count.setRange(1, 500)
+        self.sp_caliper_sample_count.setValue(1)
+        self.sp_caliper_sample_count.setToolTip(
+            "将投影宽度沿法向均分为 N 个独立子条带各自找边（1=整体平均，上限不超过投影宽度）"
+        )
+        self.sp_caliper_sample_count.valueChanged.connect(self._on_caliper_sample_count_changed)
+        num_grid.addWidget(self.sp_caliper_sample_count, 1, 1)
+
+        num_grid.addWidget(_make_muted_label("跨度 k"), 2, 0)
+        num_grid.addWidget(_make_muted_label("平滑(奇数)"), 2, 1)
 
         self.sp_caliper_span = QSpinBox()
         self.sp_caliper_span.setRange(1, 10)
         self.sp_caliper_span.setValue(1)
         self.sp_caliper_span.setToolTip("比较原始剖面 i-k 与 i+k 的灰度差")
         self.sp_caliper_span.valueChanged.connect(self._on_caliper_params_changed)
-        num_grid.addWidget(self.sp_caliper_span, 1, 1)
+        num_grid.addWidget(self.sp_caliper_span, 3, 0)
 
         self.sp_caliper_smooth = QSpinBox()
         self.sp_caliper_smooth.setRange(1, 15)
@@ -913,7 +919,7 @@ class ControlPanel(QWidget):
         self.sp_caliper_smooth.setValue(3)
         self.sp_caliper_smooth.setToolTip("沿剖面 1D 高斯核点数（1=不平滑），仅用于峰定位与亚像素")
         self.sp_caliper_smooth.valueChanged.connect(self._on_caliper_smooth_changed)
-        num_grid.addWidget(self.sp_caliper_smooth, 1, 2)
+        num_grid.addWidget(self.sp_caliper_smooth, 3, 1)
         pg.addLayout(num_grid)
 
         # 边缘对专用参数区（仅边缘对模式展开，紧凑两列排布）
@@ -985,12 +991,6 @@ class ControlPanel(QWidget):
         pg.addWidget(self.caliper_pair_widget)
         layout.addWidget(self.caliper_params_group)
 
-        # 1D 剖面曲线（参数紧凑后直接与参数同屏可见）
-        layout.addWidget(_make_section_label("1D 剖面（灰 / 灰度差）"))
-        self.caliper_profile = CaliperProfileWidget()
-        self.caliper_profile.setMinimumHeight(165)
-        layout.addWidget(self.caliper_profile)
-
         # 测量状态与边缘对汇总
         self.lbl_caliper_status = QLabel("未选中卡尺")
         self.lbl_caliper_status.setWordWrap(True)
@@ -1035,6 +1035,24 @@ class ControlPanel(QWidget):
             self.cb_caliper_polarity.setToolTip(
                 "边缘对模式下方向由配对类型决定" if is_pair else ""
             )
+
+    def _on_caliper_width_changed(self, *args):
+        if not self._caliper_params_loading:
+            width_v = self.sp_caliper_width.value()
+            if self.sp_caliper_sample_count.value() > width_v:
+                self.sp_caliper_sample_count.blockSignals(True)
+                self.sp_caliper_sample_count.setValue(width_v)
+                self.sp_caliper_sample_count.blockSignals(False)
+        self._on_caliper_params_changed()
+
+    def _on_caliper_sample_count_changed(self, *args):
+        if not self._caliper_params_loading:
+            sample_v = self.sp_caliper_sample_count.value()
+            if sample_v > self.sp_caliper_width.value():
+                self.sp_caliper_width.blockSignals(True)
+                self.sp_caliper_width.setValue(sample_v)
+                self.sp_caliper_width.blockSignals(False)
+        self._on_caliper_params_changed()
 
     def _on_caliper_min_width_changed(self, *args):
         if not self._caliper_params_loading:
@@ -1091,6 +1109,7 @@ class ControlPanel(QWidget):
             smooth=int(self.sp_caliper_smooth.value()),
             width=int(self.sp_caliper_width.value()),
             span=int(self.sp_caliper_span.value()),
+            sample_count=int(self.sp_caliper_sample_count.value()),
             pair_type=pair_type,
             min_width=int(self.sp_caliper_min_width.value()),
             max_width=int(self.sp_caliper_max_width.value()),
@@ -1113,6 +1132,7 @@ class ControlPanel(QWidget):
             self.lbl_caliper_threshold_val.setText(str(threshold))
             self.sp_caliper_smooth.setValue(int(params.smooth))
             self.sp_caliper_width.setValue(int(params.width))
+            self.sp_caliper_sample_count.setValue(int(getattr(params, "sample_count", 1)))
             self.sp_caliper_span.setValue(int(params.span))
             self.cb_caliper_pair_type.setCurrentIndex(
                 1 if params.pair_type == PAIR_DARK_BAND else 0
@@ -1159,7 +1179,6 @@ class ControlPanel(QWidget):
         self.caliper_params_group.setEnabled(enabled)
         if not enabled:
             self.lbl_caliper_current.setText("未选中")
-            self.caliper_profile.set_result(None)
             self.tbl_caliper.setRowCount(0)
             self.lbl_caliper_pair_info.setVisible(False)
             self.lbl_caliper_pair_info.setText("")
@@ -1171,7 +1190,6 @@ class ControlPanel(QWidget):
         self.update_caliper_result(result, label)
 
     def update_caliper_result(self, result, label: str = ""):
-        self.caliper_profile.set_result(result)
         self.tbl_caliper.setRowCount(0)
         self.lbl_caliper_pair_info.setVisible(False)
         self.lbl_caliper_pair_info.setText("")
@@ -1179,11 +1197,17 @@ class ControlPanel(QWidget):
             self.lbl_caliper_status.setText(f"{label} 未检测".strip())
             return
 
+        multi_strip = result.sample_count > 1
         for edge in result.selected:
             row = self.tbl_caliper.rowCount()
             self.tbl_caliper.insertRow(row)
+            idx_text = (
+                f"S{edge.strip_index + 1}-{edge.index}"
+                if multi_strip
+                else str(edge.index)
+            )
             cells = [
-                str(edge.index),
+                idx_text,
                 f"{edge.x:.2f}",
                 f"{edge.y:.2f}",
                 f"{edge.gray:.1f}",
@@ -1201,7 +1225,25 @@ class ControlPanel(QWidget):
             "未找到符合条件的边",
             "未找到符合条件的边缘对",
         )
-        if result.found and pair is not None:
+        if result.found and multi_strip:
+            if result.pairs:
+                widths = [p.width for p in result.pairs]
+                avg_w = sum(widths) / len(widths)
+                self.lbl_caliper_pair_info.setText(
+                    f"命中 {result.found_sample_count}/{result.sample_count} 区 | "
+                    f"均宽 {avg_w:.2f}px ({min(widths):.2f}~{max(widths):.2f})"
+                )
+                self.lbl_caliper_pair_info.setVisible(True)
+                self.lbl_caliper_status.setText(
+                    f"{label} 多分区边缘对 | 命中 {result.found_sample_count}/{result.sample_count} | "
+                    f"宽 {result.params.width}px / {result.sample_count}区"
+                )
+            else:
+                self.lbl_caliper_status.setText(
+                    f"{label} 分区命中 {result.found_sample_count}/{result.sample_count} | "
+                    f"共 {len(result.selected)} 条边 | 宽 {result.params.width}px"
+                )
+        elif result.found and pair is not None:
             self.lbl_caliper_pair_info.setText(
                 f"宽度 {pair.width:.2f}px | 中心 ({pair.center_x:.2f}, "
                 f"{pair.center_y:.2f}) | 偏移 {pair.center_offset:.2f}px"

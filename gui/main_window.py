@@ -28,12 +28,12 @@ from PyQt6.QtWidgets import (
 try:
     from core.history_manager import HistoryManager
     from core.qr_decoder import QRDecoder, ZXING_AVAILABLE
-    from core.caliper import CaliperParams, detect_caliper_edges
+    from algo.caliper import CaliperParams, detect_caliper_edges
     from utils.io_utils import read_image, save_image
 except (ImportError, ValueError):
     from ..core.history_manager import HistoryManager
     from ..core.qr_decoder import QRDecoder, ZXING_AVAILABLE
-    from ..core.caliper import CaliperParams, detect_caliper_edges
+    from ..algo.caliper import CaliperParams, detect_caliper_edges
     from ..utils.io_utils import read_image, save_image
 from .canvas import ImageCanvas
 from .pixel_hud import PixelInspectorWidget

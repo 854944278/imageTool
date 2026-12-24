@@ -309,6 +309,45 @@ class TestGUI(unittest.TestCase):
             7.99,
         )
 
+    def test_caliper_multi_strip_ui_and_no_profile_widget(self):
+        panel = self.window.control_panel
+        canvas = self.window.canvas
+
+        # 确认 1D 剖面图控件已移除
+        self.assertFalse(hasattr(panel, "caliper_profile"))
+
+        # 构造半幅阶跃图：上半部分有明显竖直边，下半部分为均匀灰度
+        partial_path = os.path.join(self.temp_dir.name, "partial_edge.png")
+        img = np.full((200, 200), 50, dtype=np.uint8)
+        img[60:100, 100:] = 200
+        self.assertTrue(save_image(partial_path, img))
+        self.assertTrue(self.window.load_image_from_path(partial_path))
+
+        self.window.act_caliper.trigger()
+        item = canvas.add_caliper(QPointF(20, 100), QPointF(180, 100))
+        self.assertIsNotNone(item)
+
+        # 切换为暗到亮、带宽 80、分区数 4
+        panel.cb_caliper_polarity.setCurrentIndex(1)
+        panel.sp_caliper_width.setValue(80)
+        panel.sp_caliper_sample_count.setValue(4)
+
+        self.assertEqual(item.params().width, 80)
+        self.assertEqual(item.params().sample_count, 4)
+        res = item.result()
+        self.assertIsNotNone(res)
+        self.assertEqual(res.sample_count, 4)
+        self.assertEqual(res.found_sample_count, 2)
+        self.assertTrue(res.found)
+        self.assertIn("2/4", panel.lbl_caliper_status.text())
+        self.assertEqual(panel.tbl_caliper.rowCount(), 2)
+        self.assertTrue(panel.tbl_caliper.item(0, 0).text().startswith("S"))
+
+        # 宽度下调至小于分区数时，分区数应自动同步缩小
+        panel.sp_caliper_width.setValue(2)
+        self.assertEqual(panel.sp_caliper_sample_count.value(), 2)
+        self.assertEqual(item.params().sample_count, 2)
+
     def test_ui_layout_tabs_and_collapsible_inspector(self):
         panel = self.window.control_panel
         hud = self.window.pixel_hud

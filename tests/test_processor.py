@@ -16,7 +16,7 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from core.image_processor import ImageProcessor
-from core.caliper import (
+from algo.caliper import (
     CaliperParams,
     MODE_ALL,
     MODE_FIRST,
@@ -700,10 +700,11 @@ class TestCaliper(unittest.TestCase):
         self.assertEqual(normalized.smooth, 5)
         self.assertEqual(normalized.threshold, 255.0)
         self.assertEqual(normalized.mode, MODE_FIRST)
-        self.assertEqual(normalized.width, 51)
+        self.assertEqual(normalized.width, 100)
         self.assertEqual(CaliperParams().width, 10)
         self.assertEqual(CaliperParams(width=0).normalized().width, 1)
-        self.assertEqual(CaliperParams(width=100).normalized().width, 51)
+        self.assertEqual(CaliperParams(width=100, sample_count=200).normalized().sample_count, 100)
+        self.assertEqual(CaliperParams(sample_count=0).normalized().sample_count, 1)
         self.assertEqual(normalized.span, 10)
         self.assertEqual(CaliperParams().span, 1)
         self.assertEqual(CaliperParams(span=0).normalized().span, 1)
